@@ -1,4 +1,6 @@
+import os
 import pathlib
+import signal
 import struct
 import sys
 import time
@@ -13,6 +15,11 @@ if mode == "failure":
     sys.exit(0)
 if mode == "crash":
     sys.exit(42)
+if mode == "killed":
+    if sys.platform == "win32":
+        # The exit status is a C int, so the access violation code is passed as its signed value.
+        os._exit(0xC0000005 - 2**32)
+    os.kill(os.getpid(), signal.SIGKILL)
 data = source.read_bytes()
 offset, size = struct.unpack_from(">II", data, 0x1010)
 folder = output / "CUSA00001"

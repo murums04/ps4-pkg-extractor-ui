@@ -15,17 +15,7 @@ sys.path.insert(0, str(ROOT / "src"))
 sys.path.insert(0, str(ROOT))
 
 from pkg_extractor_ui import __version__
-from pkg_extractor_ui.backend import bundled_command
 from tests.fixtures import write_encrypted_np_pkg, write_license_pkg, write_payload_pkg, write_pkg
-
-
-def run_tests(native=False):
-    command = [sys.executable, "-m", "pytest", "-q"]
-    if native:
-        bundled_command()
-        command += ["tests/test_native_backend.py"]
-    subprocess.run(command, cwd=ROOT, check=True)
-    print("BACKEND_FIXTURE_VERIFIED" if native else "TEST_SUITE_VERIFIED")
 
 
 def packaged_executable():
@@ -57,20 +47,28 @@ def check_executable(executable: Path, work: Path):
     observation = json.loads(report.read_text(encoding="utf-8"))
     assert observation["visible"] and observation["width"] >= 900
     assert observation["platform"] == expected_platform
+    expected_tls = {"win32": "schannel", "darwin": "securetransport", "linux": "openssl"}[sys.platform]
+    assert observation["icon"] and observation["tls"] == expected_tls
     assert Path(observation["extractor"]).is_file()
     endpoint = "https://api.github.com/repos/murums04/ps4-pkg-extractor-ui/releases/latest"
     for attempt in range(3):
+        if attempt:
+            time.sleep(20)
         update_report = work / f"updates-{attempt}.json"
-        subprocess.run([str(executable), "--check-updates", str(update_report)], cwd=work, env=environment,
-                       timeout=30, check=False, **options)
+        try:
+            subprocess.run([str(executable), "--check-updates", str(update_report)], cwd=work, env=environment,
+                           timeout=30, check=False, **options)
+        except subprocess.TimeoutExpired:
+            # With no name server in reach the app reports its timeout but exits only once the lookup returns.
+            pass
         update = json.loads(update_report.read_text(encoding="utf-8"))
         print(f"PACKAGED_UPDATE_CHECK: {update}")
         assert update["endpoint"] == endpoint and update["requests"] == [endpoint]
-        # Shared CI addresses can exhaust GitHub's anonymous API limit; that is not an app failure.
-        if update["message"] != "GitHub rate limit. Retry later.":
+        limited = update["message"] == "GitHub rate limit. Retry later."
+        # A runner that lost its network for a moment is worth another try; GitHub's anonymous API limit is not.
+        if update["state"] != "error" or limited:
             break
-        time.sleep(20)
-    if update["message"] == "GitHub rate limit. Retry later.":
+    if limited:
         print("WARNING: GitHub rate-limited the packaged update check; request path verified only.")
     else:
         assert update["state"] in {"current", "available", "unpublished"}
@@ -175,7 +173,7 @@ def verify_distribution():
         data = (manifest_path.parent / name).read_bytes()
         assert hashlib.sha256(data).hexdigest() == hashes["sha256"], name
         assert hashlib.sha1(b"blob " + str(len(data)).encode() + b"\0" + data).hexdigest() == hashes["git_blob"]
-    required = ["LICENSE", "THIRD_PARTY_NOTICES.md", "docs/building.md", "docs/verification.md",
+    required = ["LICENSE", "THIRD_PARTY_NOTICES.md", "docs/building.md",
                 "packaging/installer.iss", "packaging/native/CMakeLists.txt",
                 "packaging/native/compatibility.h", "packaging/app.spec",
                 "packaging/native/np-entry-padding.patch", "packaging/native/extraction-errors.patch",
@@ -198,7 +196,8 @@ def verify_distribution():
         with zipfile.ZipFile(source) as archive:
             assert archive.testzip() is None
             assert any(name.endswith("vendor/shadps4plus/src/core/file_format/pkg.cpp") for name in archive.namelist())
-            assert not any("/.work/" in name or "/.venv/" in name for name in archive.namelist())
+            assert not any("/.work/" in name or "/.venv/" in name or "-runtime/" in name or ".egg-info/" in name
+                           for name in archive.namelist())
             for name in archive.namelist():
                 relative = Path(*Path(name).parts[1:])
                 assert archive.read(name) == (ROOT / relative).read_bytes(), f"Stale source archive: {relative}"
@@ -207,10 +206,10 @@ def verify_distribution():
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("check", choices=("tests", "backend", "package", "installer", "distribution"))
+    parser.add_argument("check", choices=("package", "installer", "distribution"))
     args = parser.parse_args()
-    checks = {"tests": run_tests, "backend": lambda: run_tests(True), "package": verify_package,
-              "installer": verify_windows_installer, "distribution": verify_distribution}
+    checks = {"package": verify_package, "installer": verify_windows_installer,
+              "distribution": verify_distribution}
     checks[args.check]()
 
 

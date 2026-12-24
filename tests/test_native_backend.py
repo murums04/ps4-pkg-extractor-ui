@@ -1,10 +1,12 @@
 from pathlib import Path
+import struct
 import sys
 
 import pytest
 
 from pkg_extractor_ui.backend import ExtractionError, extract_package
-from tests.fixtures import write_encrypted_np_pkg, write_license_pkg, write_payload_pkg, write_pkg
+from tests.fixtures import (make_sfo, write_encrypted_np_pkg, write_hidden_sfo_pkg, write_license_pkg,
+                            write_payload_pkg, write_pkg)
 
 ROOT = Path(__file__).resolve().parents[1]
 ENGINE = ROOT / "backend" / ("pkg_extractor.exe" if sys.platform == "win32" else "pkg_extractor")
@@ -169,7 +171,7 @@ def test_nested_unicode_payload_and_directory_controls(tmp_path, category, flags
 
 @pytest.mark.parametrize("name", [
     "", ".", "..", "../blocked.bin", "folder/blocked.bin", "folder\\blocked.bin",
-    "payload:stream", "bad\0name", "name.", "name ", "CON", "NUL.txt", "COM¹.dat",
+    "payload:stream", "bad\0name", "name.", "name ", "CON", "NUL.txt", "COM¹.dat", "COM0", "LPT0.txt",
 ])
 def test_unsafe_payload_name_is_rejected_before_path_use(tmp_path, name):
     source, _ = write_payload_pkg(tmp_path, filename=name)
@@ -197,6 +199,50 @@ def test_malformed_directory_record_is_rejected(tmp_path, malformed):
     with pytest.raises(ExtractionError, match="Invalid PFS|Incomplete PFS"):
         extract_package(source, tmp_path / "export")
     assert list((tmp_path / "export").iterdir()) == []
+
+
+@pytest.mark.parametrize(("malformed", "message"), [
+    ("pfsc_magic", "PFSC header not found"),
+    ("block_size", "Invalid PFSC header"),
+    ("data_length", "Invalid PFSC header"),
+    ("block_table", "Invalid PFS block table"),
+    ("block_span", "Invalid PFS metadata block size"),
+    ("block_position", "PFS metadata block exceeds the cached image"),
+])
+def test_malformed_block_table_is_rejected(tmp_path, malformed, message):
+    source, _ = write_payload_pkg(tmp_path, malformed=malformed)
+    with pytest.raises(ExtractionError, match=message):
+        extract_package(source, tmp_path / "export")
+    assert list((tmp_path / "export").iterdir()) == []
+
+
+@pytest.mark.parametrize("cache_size", [0x30001, 0x7FFFFFFF])
+def test_unusual_cache_size_still_extracts(tmp_path, cache_size):
+    source, plaintext = write_payload_pkg(tmp_path, cache_size=cache_size)
+    result = extract_package(source, tmp_path / "export")
+    assert (result / "payload.bin").read_bytes() == plaintext
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Uses the Linux address-space limit")
+def test_native_allocation_failure_exits_without_crash(tmp_path):
+    import subprocess
+
+    source, _ = write_payload_pkg(tmp_path)
+    with source.open("r+b") as stream:
+        # The empty tail keeps the large entry inside the file.
+        stream.truncate(3 << 30)
+        stream.seek(0x1000 + 20)
+        stream.write(struct.pack(">I", 1 << 31))
+    (tmp_path / "user").mkdir()
+    command = [sys.executable, "-c", (
+        "import os, resource, sys; "
+        "resource.setrlimit(resource.RLIMIT_AS, (1 << 30, 1 << 30)); "
+        "os.execv(sys.argv[1], sys.argv[1:])"
+    ), str(ENGINE), str(source), str(tmp_path / "export")]
+    result = subprocess.run(command, cwd=tmp_path, capture_output=True, text=True, timeout=15)
+    assert result.returncode == 1
+    assert "Cannot extract PKG file : std::bad_alloc" in result.stdout
+    assert "THE END " not in result.stdout
 
 
 def test_native_invalid_directory_exits_without_completion(tmp_path):
@@ -291,3 +337,142 @@ def test_native_allows_user_selected_output_base_alias(tmp_path):
     assert result.returncode == 0
     assert "THE END " in result.stdout
     assert (owned_target / "CUSA00001/payload.bin").read_bytes() == plaintext
+
+
+def test_native_rejects_entries_that_repeat_one_range(tmp_path):
+    import subprocess
+
+    source = write_pkg(tmp_path, extra_data=bytes(0x8000), extra_entries=3)
+    (tmp_path / "user").mkdir()
+    result = subprocess.run([str(ENGINE), str(source), str(tmp_path / "export")], cwd=tmp_path,
+                            capture_output=True, text=True, timeout=15)
+    assert result.returncode == 1
+    assert "PKG entry exceeds package bounds" in result.stdout
+    assert "THE END " not in result.stdout
+
+
+@pytest.mark.parametrize(("offset", "value"), [(0x10, 0x7FFFFFFF), (0x18, 0xFFFFFF00), (0x1014, 0xFFFFFF00)])
+def test_native_rejects_entry_table_beyond_the_package(tmp_path, offset, value):
+    import subprocess
+
+    source = write_pkg(tmp_path)
+    contents = bytearray(source.read_bytes())
+    struct.pack_into(">I", contents, offset, value)
+    source.write_bytes(contents)
+    (tmp_path / "user").mkdir()
+    result = subprocess.run([str(ENGINE), str(source), str(tmp_path / "export")], cwd=tmp_path,
+                            capture_output=True, text=True, timeout=15)
+    assert "Cannot open PKG file :" in result.stdout
+    assert not (tmp_path / "export").exists()
+
+
+@pytest.mark.parametrize(("length", "message"), [
+    (0, "doesn't appear to be a valid PKG file"),
+    (3, "doesn't appear to be a valid PKG file"),
+    (0x100, "Cannot open PKG file : Incomplete PKG header"),
+])
+def test_native_rejects_package_shorter_than_the_header(tmp_path, length, message):
+    import subprocess
+
+    source = tmp_path / "short.pkg"
+    source.write_bytes(write_pkg(tmp_path).read_bytes()[:length])
+    (tmp_path / "user").mkdir()
+    result = subprocess.run([str(ENGINE), str(source), str(tmp_path / "export")], cwd=tmp_path,
+                            capture_output=True, text=True, timeout=15)
+    assert message in result.stdout
+    assert not (tmp_path / "export").exists()
+
+
+@pytest.mark.parametrize("key_offset", [0x1460, 0x1860])
+def test_invalid_key_data_is_rejected(tmp_path, key_offset):
+    source, _ = write_payload_pkg(tmp_path)
+    contents = bytearray(source.read_bytes())
+    contents[key_offset:key_offset + 256] = bytes(256)
+    source.write_bytes(contents)
+    with pytest.raises(ExtractionError, match="Invalid PKG key data"):
+        extract_package(source, tmp_path / "export")
+    assert list((tmp_path / "export").iterdir()) == []
+
+
+def test_actual_engine_uses_the_sfo_listed_in_the_entry_table(tmp_path):
+    source, listed = write_hidden_sfo_pkg(tmp_path)
+    result = extract_package(source, tmp_path / "export")
+    assert (result / "sce_sys" / "param.sfo").read_bytes() == listed
+    assert sorted(path.name for path in result.iterdir()) == ["sce_sys"]
+
+
+@pytest.mark.parametrize("damage", [
+    "key_table", "value_offset", "value_length", "unknown_kind", "short_number", "duplicate",
+    "unterminated", "category_line_break", "category_missing",
+])
+def test_native_rejects_malformed_sfo(tmp_path, damage):
+    import subprocess
+
+    extra = {
+        "unknown_kind": [("UNKNOWN_KIND", 0x0104, bytes(4))],
+        "short_number": [("SHORT_NUMBER", 0x0404, bytes(2))],
+        "duplicate": [("ATTRIBUTE", 0x0404, bytes(4)), ("ATTRIBUTE", 0x0404, bytes(4))],
+        "unterminated": [("PUBTOOLINFO", 0x0204, b"unterminated")],
+    }.get(damage, [])
+    category = {"category_line_break": "g\nd", "category_missing": ""}.get(damage, "gd")
+    sfo = bytearray(make_sfo(category, extra=extra))
+    if damage == "key_table":
+        struct.pack_into("<I", sfo, 8, 0xFFFFFF00)
+    elif damage == "value_offset":
+        struct.pack_into("<I", sfo, 20 + 12, 0xFFFFFF00)
+    elif damage == "value_length":
+        struct.pack_into("<II", sfo, 20 + 4, 0xFFFFFF00, 0xFFFFFF00)
+    source = write_pkg(tmp_path, sfo=bytes(sfo))
+    (tmp_path / "user").mkdir()
+    result = subprocess.run([str(ENGINE), str(source), str(tmp_path / "export")], cwd=tmp_path,
+                            capture_output=True, text=True, timeout=15)
+    assert result.returncode == 0
+    assert "Could not read SFO." in result.stdout
+    assert not (tmp_path / "export").exists()
+
+
+def test_actual_engine_accepts_numbers_and_binary_sfo_values(tmp_path):
+    extra = [("ATTRIBUTE", 0x0404, bytes(4)), ("PARAMS", 0x0004, b""), ("DETAIL", 0x0004, b"\x01\x02\x03")]
+    sfo = make_sfo(extra=extra)
+    result = extract_package(write_pkg(tmp_path, sfo=sfo), tmp_path / "export")
+    assert (result / "sce_sys" / "param.sfo").read_bytes() == sfo
+
+
+def test_payload_larger_than_the_free_space_is_rejected_before_writing(tmp_path):
+    import shutil
+
+    copies = 300
+    blocks = shutil.disk_usage(tmp_path).free // (copies * 0x10000) + 2
+    if blocks > 1 << 20:
+        pytest.skip("The drive has more free space than a small package can claim")
+    source, _ = write_payload_pkg(tmp_path, copies=copies, claimed_blocks=blocks)
+    progress = []
+    with pytest.raises(ExtractionError, match="Not enough free space"):
+        extract_package(source, tmp_path / "export", progress=lambda *step: progress.append(step))
+    assert progress == []
+    assert list((tmp_path / "export").iterdir()) == []
+
+
+def test_files_on_shared_blocks_extract_when_they_fit(tmp_path):
+    source, plaintext = write_payload_pkg(tmp_path, copies=3)
+    result = extract_package(source, tmp_path / "export")
+    for name in ("payload.bin", "1-payload.bin", "2-payload.bin"):
+        assert (result / name).read_bytes() == plaintext
+
+
+def test_native_build_applies_patches_inside_another_work_tree(tmp_path):
+    import shutil
+    import subprocess
+
+    if not shutil.which("cmake"):
+        pytest.skip("Needs CMake")
+    project = tmp_path / "project"
+    for part in ("packaging/native", "vendor/shadps4plus"):
+        shutil.copytree(ROOT / part, project / part)
+    subprocess.run(["git", "init", "-q", str(tmp_path)], check=True)
+    command = ["cmake", "-S", str(project / "packaging/native"), "-B", str(project / "build")]
+    if sys.platform == "win32":
+        command += ["-G", "Ninja"]
+    subprocess.run(command, cwd=project, check=True, capture_output=True, timeout=300)
+    original = ROOT / "vendor/shadps4plus/src/core/file_format/pkg.cpp"
+    assert (project / "build/pkg.cpp").read_bytes() != original.read_bytes()

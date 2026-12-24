@@ -9,7 +9,7 @@ import tarfile
 import tempfile
 from pathlib import Path
 
-from package_release import hash_file
+from package_release import hash_file, hdiutil
 from verify import ROOT, __version__, check_executable
 
 
@@ -31,6 +31,7 @@ def verify_linux(work, install):
     prefix = f"ps4-pkg-extractor-ui-{__version__}-linux-x64"
     portable = work / "portable"
     with tarfile.open(ROOT / "packages" / f"{prefix}-portable.tar.gz") as archive:
+        assert all(member.uid == 0 and member.uname == "root" for member in archive.getmembers())
         archive.extractall(portable, filter="data")
     payload = portable / "ps4-pkg-extractor-ui"
     check_runtime(payload)
@@ -82,14 +83,13 @@ def verify_macos(work):
     package = ROOT / "packages" / f"{prefix}.dmg"
     mount = work / "mounted"
     mount.mkdir()
-    subprocess.run(["hdiutil", "attach", str(package), "-readonly", "-nobrowse",
-                    "-mountpoint", str(mount)], check=True)
+    hdiutil("attach", str(package), "-readonly", "-nobrowse", "-mountpoint", str(mount))
     application = work / "installed/PS4 PKG Extractor UI.app"
     try:
         assert (mount / "Applications").is_symlink()
         shutil.copytree(mount / application.name, application, symlinks=True)
     finally:
-        subprocess.run(["hdiutil", "detach", str(mount)], check=True)
+        hdiutil("detach", str(mount))
     check_macos_application(application, work / "dmg-check", "macOS DMG application copy")
 
 

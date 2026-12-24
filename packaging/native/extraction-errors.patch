@@ -1,6 +1,13 @@
 --- a/pkg.cpp
 +++ b/pkg.cpp
-@@ -5,27 +5,116 @@
+@@ -1,47 +1,228 @@
+ // SPDX-FileCopyrightText: Copyright 2024 shadPS4 Emulator Project
+ // SPDX-License-Identifier: GPL-2.0-or-later
+ 
++#include <algorithm>
++#include <cstdio>
++#include <cstring>
+ #include <zlib.h>
  #include "common/io_file.h"
  #include "core/file_format/pkg.h"
  #include "core/file_format/pkg_type.h"
@@ -25,6 +32,9 @@
 -    if (inflateEnd(&decompressStream) != Z_OK) {
 -        // std::cerr << "Error ending zlib inflate" << std::endl;
 -    }
+-}
+-
+-u32 GetPFSCOffset(std::span<const u8> pfs_image) {
 +#ifdef _WIN32
 +#include <windows.h>
 +#endif
@@ -69,7 +79,7 @@
 +    }
 +    if (stem.starts_with("COM") || stem.starts_with("LPT")) {
 +        const auto suffix = std::string_view(stem).substr(3);
-+        if ((suffix.size() == 1 && suffix[0] >= '1' && suffix[0] <= '9') ||
++        if ((suffix.size() == 1 && suffix[0] >= '0' && suffix[0] <= '9') ||
 +            suffix == "\xC2\xB9" || suffix == "\xC2\xB2" || suffix == "\xC2\xB3") {
 +            return false;
 +        }
@@ -120,6 +130,75 @@
 +    return IsSafeOutputPath(extract_path, path);
 +}
 +
++bool PKG::ReadSfo(std::span<const u8> sfo, std::string& category, std::string& content_id) {
++    // The upstream reader follows offsets and lengths unchecked.
++    constexpr u64 header_size = 20;
++    constexpr u64 entry_size = 16;
++    if (sfo.size() < header_size || std::memcmp(sfo.data(), "\0PSF", 4) != 0) {
++        return false;
++    }
++    u32 version, key_table, data_table, count;
++    std::memcpy(&version, sfo.data() + 4, 4);
++    std::memcpy(&key_table, sfo.data() + 8, 4);
++    std::memcpy(&data_table, sfo.data() + 12, 4);
++    std::memcpy(&count, sfo.data() + 16, 4);
++    if ((version != 0x100 && version != 0x101) || count > 4096 ||
++        key_table < header_size + count * entry_size || key_table > data_table ||
++        data_table > sfo.size()) {
++        return false;
++    }
++    std::vector<std::string_view> keys;
++    category.clear();
++    content_id.clear();
++    for (u64 i = 0; i < count; i++) {
++        u16 key_offset, format;
++        u32 length, capacity, data_offset;
++        const u8* entry = sfo.data() + header_size + i * entry_size;
++        std::memcpy(&key_offset, entry, 2);
++        std::memcpy(&format, entry + 2, 2);
++        std::memcpy(&length, entry + 4, 4);
++        std::memcpy(&capacity, entry + 8, 4);
++        std::memcpy(&data_offset, entry + 12, 4);
++        const u64 key_start = u64{key_table} + key_offset;
++        const u64 data_start = u64{data_table} + data_offset;
++        if (key_start >= data_table || length > capacity || data_start > sfo.size() ||
++            capacity > sfo.size() - data_start) {
++            return false;
++        }
++        const auto* key_end = static_cast<const u8*>(
++            std::memchr(sfo.data() + key_start, 0, data_table - key_start));
++        if (key_end == nullptr) {
++            return false;
++        }
++        const std::string_view key(reinterpret_cast<const char*>(sfo.data() + key_start),
++                                   key_end - (sfo.data() + key_start));
++        if (std::find(keys.begin(), keys.end(), key) != keys.end()) {
++            return false;
++        }
++        keys.push_back(key);
++        const bool text = format == 0x0204;
++        const bool valid = text ? length == 0 || sfo[data_start + length - 1] == 0
++                                : format == 0x0404 ? length == 4 : format == 0x0004;
++        if (!valid) {
++            return false;
++        }
++        if (key != "CATEGORY" && key != "CONTENT_ID") {
++            continue;
++        }
++        if (!text) {
++            return false;
++        }
++        // The checked terminator ends the value inside its field.
++        auto& value = key == "CATEGORY" ? category : content_id;
++        value = length != 0 ? reinterpret_cast<const char*>(sfo.data() + data_start) : "";
++        // Both values go to the line-based status output.
++        if (!std::all_of(value.begin(), value.end(), [](unsigned char c) { return c >= 0x20 && c < 0x7F; })) {
++            return false;
++        }
++    }
++    return !category.empty();
++}
++
 +static bool ReadPfsDirent(std::span<const char> block, size_t offset, Dirent& entry) {
 +    constexpr size_t header_size = offsetof(Dirent, name);
 +    if (offset > block.size() || block.size() - offset < header_size) {
@@ -135,10 +214,106 @@
 +    }
 +    std::memcpy(entry.name, block.data() + offset + header_size, entry.namelen);
 +    return true;
++}
++
++std::optional<u64> GetPFSCOffset(std::span<const u8> pfs_image) {
+     static constexpr u32 PfscMagic = 0x43534650;
+     u32 value;
+-    for (u32 i = 0x20000; i < pfs_image.size(); i += 0x10000) {
++    for (u64 i = 0x20000; i + sizeof(u32) <= pfs_image.size(); i += 0x10000) {
+         std::memcpy(&value, &pfs_image[i], sizeof(u32));
+         if (value == PfscMagic)
+             return i;
+     }
+-    return -1;
++    return std::nullopt;
++}
++
++// The upstream function ignores invalid padding and then copies an unset buffer.
++static bool DecryptKey(const CryptoPP::RSA::PrivateKey& key, std::span<const u8, 256> ciphertext,
++                       std::span<u8, 32> output) {
++    std::array<u8, 256> plaintext{};
++    CryptoPP::AutoSeededRandomPool rng;
++    const auto result = CryptoPP::RSAES_PKCS1v15_Decryptor(key).Decrypt(
++        rng, ciphertext.data(), ciphertext.size(), plaintext.data());
++    if (!result.isValidCoding || result.messageLength < output.size()) {
++        return false;
++    }
++    std::copy_n(plaintext.begin(), output.size(), output.begin());
++    return true;
  }
  
- u32 GetPFSCOffset(std::span<const u8> pfs_image) {
-@@ -103,7 +192,12 @@
+ PKG::PKG() = default;
+ 
+ PKG::~PKG() = default;
++
++bool PKG::IsPackage(const std::filesystem::path& filepath) {
++    Common::FS::IOFile file(filepath, Common::FS::FileAccessMode::Read);
++    u32_be magic{};
++    return file.IsOpen() && file.Read(magic) == 1 && magic == 0x7F434E54;
++}
+ 
+ bool PKG::Open(const std::filesystem::path& filepath, std::string& failreason) {
+     Common::FS::IOFile file(filepath, Common::FS::FileAccessMode::Read);
+@@ -50,7 +231,10 @@
+     }
+     pkgSize = file.GetSize();
+ 
+-    file.Read(pkgheader);
++    if (file.Read(pkgheader) != 1) {
++        failreason = "Incomplete PKG header";
++        return false;
++    }
+     if (pkgheader.magic != 0x7F434E54)
+         return false;
+ 
+@@ -69,11 +253,16 @@
+     u32 offset = pkgheader.pkg_table_entry_offset;
+     u32 n_files = pkgheader.pkg_table_entry_count;
+ 
++    if (offset > pkgSize || u64{n_files} * sizeof(PKGEntry) > pkgSize - offset) {
++        failreason = "PKG entry table exceeds package bounds";
++        return false;
++    }
+     if (!file.Seek(offset)) {
+         failreason = "Failed to seek to PKG table entry offset";
+         return false;
+     }
+ 
++    bool sfo_found = false;
+     for (int i = 0; i < n_files; i++) {
+         PKGEntry entry{};
+         file.Read(entry.id);
+@@ -87,13 +276,24 @@
+         // Try to figure out the name
+         const auto name = GetEntryNameByType(entry.id);
+         if (name == "param.sfo") {
+-            sfo.clear();
+-            if (!file.Seek(entry.offset)) {
++            const u64 sfo_offset = entry.offset;
++            const u64 sfo_size = entry.size;
++            if (sfo_found || sfo_size > 4 * 1024 * 1024 || sfo_offset > pkgSize ||
++                sfo_size > pkgSize - sfo_offset) {
++                failreason = "Invalid param.sfo entry";
++                return false;
++            }
++            sfo_found = true;
++            const auto table_position = file.Tell();
++            if (!file.Seek(sfo_offset)) {
+                 failreason = "Failed to seek to param.sfo offset";
+                 return false;
+             }
+-            sfo.resize(entry.size);
+-            file.ReadRaw<u8>(sfo.data(), entry.size);
++            sfo.resize(sfo_size);
++            if (file.Read(sfo) != sfo_size || !file.Seek(table_position)) {
++                failreason = "Failed to read param.sfo";
++                return false;
++            }
+         }
+     }
+     file.Close();
+@@ -103,7 +303,12 @@
  
  bool PKG::Extract(const std::filesystem::path& filepath, const std::filesystem::path& extract,
                    std::string& failreason) {
@@ -152,8 +327,47 @@
      pkgpath = filepath;
      Common::FS::IOFile file(filepath, Common::FS::FileAccessMode::Read);
      if (!file.IsOpen()) {
-@@ -152,7 +246,12 @@
+@@ -127,17 +332,22 @@
+     u32 offset = pkgheader.pkg_table_entry_offset;
+     u32 n_files = pkgheader.pkg_table_entry_count;
  
+-    std::array<u8, 64> concatenated_ivkey_dk3;
+-    std::array<u8, 32> seed_digest;
+-    std::array<std::array<u8, 32>, 7> digest1;
+-    std::array<std::array<u8, 256>, 7> key1;
+-    std::array<u8, 256> imgkeydata;
+-
++    std::array<u8, 64> concatenated_ivkey_dk3{};
++    std::array<u8, 32> seed_digest{};
++    std::array<std::array<u8, 32>, 7> digest1{};
++    std::array<std::array<u8, 256>, 7> key1{};
++    std::array<u8, 256> imgkeydata{};
++
++    if (offset > pkgSize || u64{n_files} * sizeof(PKGEntry) > pkgSize - offset) {
++        failreason = "PKG entry table exceeds package bounds";
++        return false;
++    }
+     if (!file.Seek(offset)) {
+         failreason = "Failed to seek to PKG table entry offset";
+         return false;
+     }
+ 
++    u64 entry_total = 0;
+     for (int i = 0; i < n_files; i++) {
+         PKGEntry entry{};
+         file.Read(entry.id);
+@@ -150,9 +360,22 @@
+ 
+         auto currentPos = file.Tell();
+ 
++        // Repeated entries would write more data than the package holds.
++        entry_total += entry.size;
++        if (u64{entry.offset} > pkgSize || u64{entry.size} > pkgSize - entry.offset ||
++            entry_total > pkgSize) {
++            failreason = "PKG entry exceeds package bounds";
++            return false;
++        }
++
          // Try to figure out the name
          const auto name = GetEntryNameByType(entry.id);
 -        const auto filepath = extract_path / "sce_sys" / name;
@@ -166,7 +380,7 @@
          std::filesystem::create_directories(filepath.parent_path());
  
          if (name.empty()) {
-@@ -167,9 +266,10 @@
+@@ -167,9 +390,10 @@
              std::vector<u8> data;
              data.resize(entry.size);
              file.ReadRaw<u8>(data.data(), entry.size);
@@ -180,7 +394,31 @@
              file.Seek(currentPos);
              continue;
          }
-@@ -216,8 +316,10 @@
+@@ -188,7 +412,10 @@
+                 file.Read(key1[i]);
+             }
+ 
+-            PKG::crypto.RSA2048Decrypt(dk3_, key1[3], true); // decrypt DK3
++            if (!DecryptKey(crypto.key_pkg_derived_key3_keyset_init(), key1[3], dk3_)) {
++                failreason = "Invalid PKG key data";
++                return false;
++            }
+         } else if (entry.id == 0x20) {                       // IMAGE_KEY, seek; IV_KEY
+             file.Seek(entry.offset);
+             file.Read(imgkeydata);
+@@ -201,7 +428,10 @@
+             // imgkey_ to use for last step to get ekpfs
+             PKG::crypto.aesCbcCfb128Decrypt(ivKey, imgkeydata, imgKey);
+             // ekpfs key to get data and tweak keys.
+-            PKG::crypto.RSA2048Decrypt(ekpfsKey, imgKey, false);
++            if (!DecryptKey(crypto.FakeKeyset_keyset_init(), imgKey, ekpfsKey)) {
++                failreason = "Invalid PKG key data";
++                return false;
++            }
+         } else if (entry.id == 0x80) {
+             // GENERAL_DIGESTS, seek;
+             // file.Seek(entry.offset, fsSeekSet);
+@@ -216,8 +446,10 @@
          std::vector<u8> data;
          data.resize(entry.size);
          file.ReadRaw<u8>(data.data(), entry.size);
@@ -193,7 +431,7 @@
  
          // CBC needs the complete ciphertext block, including bytes beyond the logical size.
          if (entry.id == 0x400 || entry.id == 0x401 || entry.id == 0x402 || entry.id == 0x403) {
-@@ -248,7 +350,7 @@
+@@ -248,7 +480,7 @@
              decNp.resize(plaintext_size);
              Common::FS::IOFile out(extract_path / "sce_sys" / name,
                                     Common::FS::FileAccessMode::Write);
@@ -202,25 +440,118 @@
                  failreason = "Failed to write decrypted PKG entry";
                  return false;
              }
-@@ -314,8 +416,15 @@
+@@ -258,7 +490,7 @@
+     }
+ 
+     // Read the seed
+-    std::array<u8, 16> seed;
++    std::array<u8, 16> seed{};
+     if (!file.Seek(pkgheader.pfs_image_offset + 0x370)) {
+         failreason = "Failed to seek to PFS image offset";
+         return false;
+@@ -270,30 +502,60 @@
+     const u32 length = pkgheader.pfs_cache_size * 0x2; // Seems to be ok.
+ 
+     int num_blocks = 0;
+-    std::vector<u8> pfsc(length);
++    std::vector<u8> pfsc;
+     if (length != 0) {
++        const u64 image_offset = pkgheader.pfs_image_offset;
++        if (image_offset >= pkgSize) {
++            failreason = "PFS image offset exceeds package bounds";
++            return false;
++        }
++        // Only bytes present can be read, in whole sectors.
++        const u64 image_size = (std::min<u64>(length, pkgSize - image_offset) + 0xFFF) & ~u64{0xFFF};
+         // Read encrypted pfs_image
+-        std::vector<u8> pfs_encrypted(length);
+-        file.Seek(pkgheader.pfs_image_offset);
++        std::vector<u8> pfs_encrypted(image_size);
++        file.Seek(image_offset);
+         file.Read(pfs_encrypted);
+         file.Close();
+         // Decrypt the pfs_image.
+-        std::vector<u8> pfs_decrypted(length);
+-        PKG::crypto.decryptPFS(dataKey, tweakKey, pfs_encrypted, pfs_decrypted, 0);
++        std::vector<u8> pfs_decrypted(image_size);
++        // The decryption counts bytes in an int.
++        constexpr u64 part_size = 0x40000000;
++        for (u64 done = 0; done < image_size; done += part_size) {
++            const u64 part = std::min(part_size, image_size - done);
++            PKG::crypto.decryptPFS(dataKey, tweakKey, std::span<const u8>(pfs_encrypted).subspan(done, part),
++                                   std::span<u8>(pfs_decrypted).subspan(done, part), done / 0x1000);
++        }
+ 
+         // Retrieve PFSC from decrypted pfs_image.
+-        pfsc_offset = GetPFSCOffset(pfs_decrypted);
+-        std::memcpy(pfsc.data(), pfs_decrypted.data() + pfsc_offset, length - pfsc_offset);
++        const auto found_offset = GetPFSCOffset(pfs_decrypted);
++        if (!found_offset) {
++            failreason = "PFSC header not found";
++            return false;
++        }
++        pfsc_offset = *found_offset;
++        pfsc.assign(pfs_decrypted.begin() + pfsc_offset, pfs_decrypted.end());
+ 
+         PFSCHdr pfsChdr;
+         std::memcpy(&pfsChdr, pfsc.data(), sizeof(pfsChdr));
+-
+-        num_blocks = (int)(pfsChdr.data_length / pfsChdr.block_sz2);
+-        sectorMap.resize(num_blocks + 1); // 8 bytes, need extra 1 to get the last offset.
+-
+-        for (int i = 0; i < num_blocks + 1; i++) {
+-            std::memcpy(&sectorMap[i], pfsc.data() + pfsChdr.block_offsets + i * 8, 8);
+-        }
++        if (pfsChdr.block_sz2 <= 0 || pfsChdr.data_length < 0 || pfsChdr.block_offsets < 0) {
++            failreason = "Invalid PFSC header";
++            return false;
++        }
++
++        // 8 bytes, need extra 1 to get the last offset. Entries beyond the cached image cannot be read.
++        const u64 block_count = pfsChdr.data_length / pfsChdr.block_sz2;
++        const u64 table_offset = pfsChdr.block_offsets;
++        const u64 table_entries = table_offset < pfsc.size() ? (pfsc.size() - table_offset) / 8 : 0;
++        const u64 entries = std::min(block_count + 1, table_entries);
++        if (block_count != 0 && entries < 2) {
++            failreason = "Invalid PFS block table";
++            return false;
++        }
++        sectorMap.resize(entries);
++        for (u64 i = 0; i < entries; i++) {
++            std::memcpy(&sectorMap[i], pfsc.data() + table_offset + i * 8, 8);
++        }
++        num_blocks = entries == 0 ? 0 : (int)(entries - 1);
+     }
+ 
+     u32 ent_size = 0;
+@@ -308,14 +570,24 @@
+     for (int i = 0; i < num_blocks; i++) {
+         const u64 sectorOffset = sectorMap[i];
+         const u64 sectorSize = sectorMap[i + 1] - sectorOffset;
++        if (sectorSize == 0 || sectorSize > 0x10000) {
++            failreason = "Invalid PFS metadata block size";
++            return false;
++        }
++        if (sectorOffset > pfsc.size() || sectorSize > pfsc.size() - sectorOffset) {
++            failreason = "PFS metadata block exceeds the cached image";
++            return false;
++        }
+ 
+         compressedData.resize(sectorSize);
+         std::memcpy(compressedData.data(), pfsc.data() + sectorOffset, sectorSize);
  
          if (sectorSize == 0x10000) // Uncompressed data
              std::memcpy(decompressedData.data(), compressedData.data(), 0x10000);
 -        else if (sectorSize < 0x10000) // Compressed data
 -            DecompressPFSC(compressedData, decompressedData);
-+        else if (sectorSize > 0 && sectorSize < 0x10000) { // Compressed data
-+            if (!DecompressPFSC(compressedData, decompressedData)) {
-+                failreason = "Failed to decompress PFS metadata block";
-+                return false;
-+            }
-+        } else {
-+            failreason = "Invalid PFS metadata block size";
++        else if (!DecompressPFSC(compressedData, decompressedData)) { // Compressed data
++            failreason = "Failed to decompress PFS metadata block";
 +            return false;
 +        }
  
          if (i == 0) {
              std::memcpy(&ndinode, decompressedData.data() + 0x30, 4); // number of folders and files
-@@ -327,7 +436,7 @@
+@@ -327,7 +599,7 @@
              occupied_blocks += 1;
  
          if (i >= 1 && i <= occupied_blocks) { // Get all iNodes, gives type, file size and location.
@@ -229,7 +560,7 @@
                  Inode node;
                  std::memcpy(&node, &decompressedData[p], sizeof(node));
                  if (node.Mode == 0) {
-@@ -346,24 +455,21 @@
+@@ -346,24 +618,21 @@
  
          if (uroot_reached) {
              for (int i = 0; i < 0x10000; i += ent_size) {
@@ -264,7 +595,7 @@
                      uroot_reached = false;
                      break;
                  }
-@@ -380,28 +486,57 @@
+@@ -380,28 +649,57 @@
          bool end_reached = false;
          if (dinode_reached) {
              for (int j = 0; j < 0x10000; j += ent_size) { // Skip the first parent and child.
@@ -336,12 +667,33 @@
                      }
                      ndinode_counter++;
                      if ((ndinode_counter + 1) == ndinode) // 1 for the image itself (root).
-@@ -413,69 +548,86 @@
+@@ -413,69 +711,111 @@
              }
          }
      }
 +    if (num_blocks != 0 && ndinode_counter + 1 != ndinode) {
 +        failreason = "Incomplete PFS directory table";
++        return false;
++    }
++    // Files may share blocks, so the result is sized before it is written.
++    u64 payload_size = 0;
++    for (const auto& entry : fsTable) {
++        if (entry.type != PFS_FILE) {
++            continue;
++        }
++        const auto& node = iNodeBuf[entry.inode];
++        if (!IsValidFileNode(node) || static_cast<u64>(node.Size) > UINT64_MAX - payload_size) {
++            failreason = "Invalid PFS file size or block count";
++            return false;
++        }
++        payload_size += node.Size;
++    }
++    std::error_code space_error;
++    const auto space = std::filesystem::space(extract_path, space_error);
++    if (!space_error && payload_size > space.available) {
++        char needed[32];
++        std::snprintf(needed, sizeof(needed), "%.1f", payload_size / 1e9);
++        failreason = std::string("Not enough free space: the package contents need ") + needed + " GB";
 +        return false;
 +    }
      return true;
@@ -410,6 +762,11 @@
 -        inflated.Close();
 -    }
 -}
++bool PKG::IsValidFileNode(const Inode& node) const {
++    return node.Size >= 0 && node.Blocks == (static_cast<u64>(node.Size) + 0xFFFF) / 0x10000 &&
++           static_cast<u64>(node.loc) + node.Blocks < sectorMap.size();
++}
++
 +bool PKG::ExtractFiles(const int index, std::string& failreason) {
 +    const auto& entry = fsTable[index];
 +    if (entry.type != PFS_FILE) {
@@ -425,8 +782,7 @@
 +        failreason = "PFS output path escapes extraction root";
 +        return false;
 +    }
-+    if (node.Size < 0 || node.Blocks != (static_cast<u64>(node.Size) + 0xFFFF) / 0x10000 ||
-+        static_cast<u64>(node.loc) + node.Blocks >= sectorMap.size()) {
++    if (!IsValidFileNode(node)) {
 +        failreason = "Invalid PFS file size or block count";
 +        return false;
 +    }
@@ -497,12 +853,14 @@
  
  struct PKGHeader {
      u32_be magic; // Magic
-@@ -102,8 +102,11 @@
+@@ -102,8 +102,13 @@
      PKG();
      ~PKG();
  
 +    static bool IsSafePathComponent(std::string_view name);
 +    static bool IsSafeOutputPath(const std::filesystem::path& root, const std::filesystem::path& path);
++    static bool ReadSfo(std::span<const u8> sfo, std::string& category, std::string& content_id);
++    static bool IsPackage(const std::filesystem::path& filepath);
 +
      bool Open(const std::filesystem::path& filepath, std::string& failreason);
 -    void ExtractFiles(const int index);
@@ -510,18 +868,78 @@
      bool Extract(const std::filesystem::path& filepath, const std::filesystem::path& extract,
                   std::string& failreason);
  
-@@ -146,6 +149,8 @@
+@@ -146,24 +151,27 @@
           {PKGContentFlag::CUMULATIVE_PATCH, "CUMULATIVE_PATCH"}}};
  
  private:
 +    bool IsWithinExtractionRoot(const std::filesystem::path& path) const;
++    bool IsValidFileNode(const Inode& node) const;
 +    std::unordered_map<int, std::filesystem::path> directoryPaths;
      Crypto crypto;
      u64 pkgSize = 0;
-     char pkgTitleID[9];
+-    char pkgTitleID[9];
+-    PKGHeader pkgheader;
++    char pkgTitleID[9]{};
++    PKGHeader pkgheader{};
+     std::string pkgFlags;
+ 
+     std::unordered_map<int, std::filesystem::path> extractPaths;
+     std::vector<pfs_fs_table> fsTable;
+     std::vector<Inode> iNodeBuf;
+     std::vector<u64> sectorMap;
+-    u64 pfsc_offset;
++    u64 pfsc_offset = 0;
+ 
+-    std::array<u8, 32> dk3_;
+-    std::array<u8, 32> ivKey;
+-    std::array<u8, 256> imgKey;
+-    std::array<u8, 32> ekpfsKey;
+-    std::array<u8, 16> dataKey;
+-    std::array<u8, 16> tweakKey;
++    std::array<u8, 32> dk3_{};
++    std::array<u8, 32> ivKey{};
++    std::array<u8, 256> imgKey{};
++    std::array<u8, 32> ekpfsKey{};
++    std::array<u8, 16> dataKey{};
++    std::array<u8, 16> tweakKey{};
+     std::vector<u8> decNp;
+ 
+     std::filesystem::path pkgpath;
 --- a/main.cpp
 +++ b/main.cpp
-@@ -37,6 +37,21 @@
+@@ -2,12 +2,10 @@
+ 
+ #include <iostream>
+ #include "core/file_format/pkg.h"
+-#include "core/file_format/psf.h"
+ #include "common/path_util.h"
+ #include "common/string_util.h"
+-#include "core/loader.h"
+ 
+-int main(int argc, char** argv){
++int main(int argc, char** argv) try {
+ 	std::filesystem::path file = "";
+ 	std::filesystem::path output_folder_path = "";
+ 	
+@@ -19,7 +17,7 @@
+ 		}
+ 	}
+ 	
+-	if (Loader::DetectFileType(file) == Loader::FileTypes::Pkg) {
++	if (PKG::IsPackage(file)) {
+ 		std::cout << file << " is a valid PKG\n" << std::endl;
+ 		
+ 		PKG pkg = PKG();
+@@ -30,17 +28,30 @@
+         }else{
+ 			std::cout << "open PKG file success" << std::endl;
+ 			
+-			PSF psf = PSF();
++			std::string category, content_id;
+ 			
+-			if (!psf.Open(pkg.sfo)) {
++			if (!PKG::ReadSfo(pkg.sfo, category, content_id)) {
+ 				std::cout << "Could not read SFO." << std::endl;
  			}else{
  				std::cout << "open PSF success" << std::endl;
  				
@@ -542,13 +960,21 @@
 +                }
  				output_folder_path /= pkg.GetTitleID();
  				
- 				std::string category;
-@@ -58,10 +73,15 @@
- 					std::string content_id;
- 					if (auto value = psf.GetString("CONTENT_ID"); value.has_value()) {
- 						content_id = std::string{*value};
+-				std::string category;
+-				category += *psf.GetString("CATEGORY");
+ 				std::cout << "PSF category = " << category << std::endl;
+ 				
+ 				std::string pkgType = pkg.GetPkgFlags();
+@@ -55,13 +66,16 @@
+ 				}else if(category == "ac"){
+ 					std::cout << "pkg is a dlc" << std::endl;
+ 					ret = 103;
+-					std::string content_id;
+-					if (auto value = psf.GetString("CONTENT_ID"); value.has_value()) {
+-						content_id = std::string{*value};
 -						std::string entitlement_label = Common::SplitString(content_id, '-')[2];
 -						output_folder_path /= entitlement_label;
++					if (!content_id.empty()) {
 +                        const auto parts = Common::SplitString(content_id, '-');
 +                        if (parts.size() != 3 || !PKG::IsSafePathComponent(parts[2])) {
 +                            std::cout << "Cannot extract PKG file : Invalid DLC content ID" << std::endl;
@@ -561,7 +987,7 @@
  					}
  				}else{
  					std::cout << "pkg is a base game" << std::endl;
-@@ -73,17 +93,25 @@
+@@ -73,17 +87,25 @@
  					return ret;
  				}
  				
@@ -588,6 +1014,14 @@
  					}
  				}
  			}
+@@ -100,4 +122,7 @@
+ 	}
+ 	
+ 	return 0;
++} catch (const std::exception& error) {
++    std::cout << "Cannot extract PKG file : " << error.what() << std::endl;
++    return 1;
+ }
 --- a/common/io_file.h
 +++ b/common/io_file.h
 @@ -10,7 +10,7 @@

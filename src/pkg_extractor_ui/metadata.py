@@ -36,6 +36,7 @@ def read_sfo(data: bytes) -> dict[str, str]:
     if not 20 + count * 16 <= keys <= values <= len(data):
         raise PackageError("Invalid param.sfo table offsets.")
     result = {}
+    seen = set()
     for index in range(count):
         key_offset, kind, length, capacity, value_offset = struct.unpack_from(
             "<HHIII", data, 20 + index * 16)
@@ -48,16 +49,23 @@ def read_sfo(data: bytes) -> dict[str, str]:
         checked_range(values + value_offset, capacity, len(data), "SFO value")
         try:
             key = data[key_start:key_end].decode("utf-8")
-            if key in result:
-                raise PackageError("Duplicate param.sfo key.")
-            if kind == 0x0204:
-                value = data[values + value_offset:values + value_offset + length]
-                if value and not value.endswith(b"\0"):
-                    raise PackageError("Unterminated param.sfo string.")
-                # Only IDs and the category are checked; display strings need not be valid UTF-8.
-                result[key] = value[:-1].decode("utf-8", errors="replace")
         except UnicodeDecodeError as error:
             raise PackageError("Invalid text in param.sfo.") from error
+        if key in seen:
+            raise PackageError("Duplicate param.sfo key.")
+        seen.add(key)
+        if kind == 0x0204:
+            value = data[values + value_offset:values + value_offset + length]
+            if value and not value.endswith(b"\0"):
+                raise PackageError("Unterminated param.sfo string.")
+            # Only IDs and the category are checked; display strings need not be valid UTF-8.
+            result[key] = value.split(b"\0", 1)[0].decode("utf-8", errors="replace")
+        elif kind not in (0x0004, 0x0404) or (kind == 0x0404 and length != 4):
+            raise PackageError("Invalid param.sfo entry.")
+        # The extractor accepts only plain text for these two.
+        plain = key in result and result[key].isascii() and result[key].isprintable()
+        if key in ("CATEGORY", "CONTENT_ID") and not plain:
+            raise PackageError("Invalid param.sfo entry.")
     return result
 
 
@@ -88,8 +96,8 @@ def read_package(path: Path) -> PackageInfo:
                 (content_offset, content_size, pfs_offset, pfs_size, pfs_cache_size))
             # License-only DLC may leave the total size field unset.
             if declared_size != file_size and not (declared_size == 0 and license_only):
-                raise PackageError("The PKG size does not match its header. The file may be incomplete "
-                                   "or one part of a split package; merge split parts first.")
+                raise PackageError("The PKG size does not match its header. "
+                                   "The file may be incomplete or split; merge split parts first.")
             content_id = header[0x40:0x64].rstrip(b"\0").decode("ascii", errors="strict")
             match = re.fullmatch(r"[A-Z]{2}\d{4}-([A-Z]{4}\d{5})_\d{2}-([A-Za-z0-9_]{1,16})", content_id)
             if not match:
@@ -98,9 +106,14 @@ def read_package(path: Path) -> PackageInfo:
             stream.seek(table_offset)
             table = stream.read(count * 32)
             sfo_entry = None
+            entry_total = 0
             for index in range(count):
                 entry_id, _, _, _, offset, size = struct.unpack_from(">6I", table, index * 32)
                 checked_range(offset, size, file_size, "PKG entry")
+                # Entries that repeat one range would fill the disk.
+                entry_total += size
+                if entry_total > file_size:
+                    raise PackageError("The PKG entries are larger than the package.")
                 if entry_id == 0x1000:
                     if sfo_entry is not None or size > 4 * 1024 * 1024:
                         raise PackageError("Invalid param.sfo entry.")
@@ -129,7 +142,8 @@ def read_package(path: Path) -> PackageInfo:
             relative = Path(title_id)
         if declared_size == 0 and kind != "DLC":
             raise PackageError("A package with no declared size must be a license-only DLC.")
-        return PackageInfo(source, title_id, fields.get("TITLE", title_id), kind,
+        # A longer title would stall the views that show it.
+        return PackageInfo(source, title_id, fields.get("TITLE", title_id)[:128], kind,
                            content_id, relative, file_size, pfs_size, sfo)
     except (OSError, UnicodeError, struct.error) as error:
         raise PackageError(f"Could not read the PKG: {error}") from error

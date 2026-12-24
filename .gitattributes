@@ -1,2 +1,4 @@
+* text=auto eol=lf
+licenses/** -text
 vendor/shadps4plus/** -text
 packaging/native/*.patch -text whitespace=-blank-at-eol,-space-before-tab

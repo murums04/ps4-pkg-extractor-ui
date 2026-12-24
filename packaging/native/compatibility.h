@@ -1,6 +1,6 @@
 #pragma once
 
-// Supply missing platform declarations without modifying the pinned upstream files.
+// Declarations the pinned upstream files lack.
 #include <optional>
 
 #ifdef __APPLE__

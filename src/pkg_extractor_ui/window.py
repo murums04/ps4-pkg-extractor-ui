@@ -1,27 +1,29 @@
+from html import escape
 from pathlib import Path
 
-from PySide6.QtCore import QEvent, Qt, QUrl, Signal
-from PySide6.QtGui import QColor, QDesktopServices, QIcon, QKeySequence, QShortcut
+from PySide6.QtCore import QEvent, QRectF, QSettings, Qt, QUrl, Signal
+from PySide6.QtGui import (
+    QColor, QDesktopServices, QFont, QFontMetricsF, QIcon, QKeySequence,
+    QPainter, QPainterPath, QPen, QShortcut,
+)
 from PySide6.QtWidgets import (
-    QAbstractItemView, QFileDialog, QFrame, QHBoxLayout, QHeaderView, QLabel,
+    QAbstractItemView, QApplication, QFileDialog, QFrame, QHBoxLayout, QHeaderView,
     QLineEdit, QMainWindow, QPlainTextEdit, QProgressBar, QPushButton, QSplitter,
-    QTableWidget, QTableWidgetItem, QVBoxLayout, QWidget,
+    QStyle, QStyledItemDelegate, QStyleOptionViewItem, QTableWidget, QTableWidgetItem,
+    QVBoxLayout, QWidget,
 )
 
 from . import __version__
-from .about import AboutDialog
+from .about import AboutDialog, text_label
 from .assets import asset_path
 from .jobs import ExtractionWorker
 from .metadata import PackageError, read_package
 from .native_theme import install_native_theme
-from .theme import STYLE
+from .theme import ACCENT, ACCENT_TINT, MUTED, TEXT, WARNING, apply_theme, set_flag
 from .updates import UpdateChecker
-
-OUTPUT_HINT = "Folders by title ID: CUSA…, CUSA…-patch. Existing names get numbered copies."
 
 
 def expand_folders(paths, suffixes):
-    """Yield dropped files, plus matching files directly inside dropped folders."""
     for path in map(Path, paths):
         try:
             if path.is_dir():
@@ -35,52 +37,168 @@ def expand_folders(paths, suffixes):
         yield path
 
 
-def label(text, name="", wrap=False):
-    widget = QLabel(text)
-    widget.setTextFormat(Qt.TextFormat.PlainText)
-    widget.setObjectName(name)
-    widget.setWordWrap(wrap)
-    return widget
+def fitted_size(width, height, available):
+    return min(width, available.width() - 40), min(height, available.height() - 60)
 
 
-class DropArea(QFrame):
-    files_dropped = Signal(list)
+SETTINGS = ("murums", "PS4 PKG Extractor UI")
 
-    def __init__(self):
-        super().__init__()
-        self.setObjectName("DropArea")
-        self.setAcceptDrops(True)
-        layout = QHBoxLayout(self)
-        layout.setContentsMargins(22, 14, 18, 14)
-        layout.addWidget(label("↓", "DropIcon"))
-        text = QVBoxLayout()
-        text.setSpacing(3)
-        text.addWidget(label("Drop PKG files", "DropTitle"))
-        text.addWidget(label("Games · Updates · DLC", "Hint"))
-        layout.addLayout(text, 1)
-        self.add_button = QPushButton("Add files…")
-        self.add_button.setAccessibleName("Add PKG files")
-        layout.addWidget(self.add_button)
+
+def user_settings():
+    return QSettings(*SETTINGS)
+
+
+def plain_tip(text):
+    # Qt formats a tooltip that looks like HTML, and titles come from the package.
+    return f'<p style="white-space: pre">{escape(text)}</p>' if "<" in text or "&" in text else text
+
+
+OUTPUT_ROLE = Qt.ItemDataRole.UserRole + 1
+
+
+class QueueTable(QTableWidget):
+    browse_requested = Signal()
+
+    def __init__(self, labels, invitation):
+        super().__init__(0, len(labels))
+        self.invitation = invitation
+        self.hovered = -1
+        self.setHorizontalHeaderLabels(labels)
+        self.setMouseTracking(True)
+        self.entered.connect(lambda index: self.hover(index.row()))
+        self.viewportEntered.connect(lambda: self.hover(-1))
+        self.model().rowsInserted.connect(self.refresh_empty_state)
+        self.model().rowsRemoved.connect(self.refresh_empty_state)
+        self.refresh_empty_state()
+
+    def refresh_empty_state(self):
+        empty = self.rowCount() == 0
+        self.horizontalHeader().setVisible(not empty)
+        set_flag(self, "empty", empty)
+        # A frame measures its border again only on a style change.
+        QApplication.sendEvent(self, QEvent(QEvent.Type.StyleChange))
+        if empty:
+            self.viewport().setCursor(Qt.CursorShape.PointingHandCursor)
+        else:
+            self.viewport().unsetCursor()
+
+    def hover(self, row):
+        # Qt marks only the cell under the pointer.
+        if row != self.hovered:
+            self.hovered = row
+            self.viewport().update()
+
+    def leaveEvent(self, event):
+        super().leaveEvent(event)
+        self.hover(-1)
 
     def highlight(self, active):
-        self.setProperty("dragging", active)
-        self.style().unpolish(self)
-        self.style().polish(self)
+        set_flag(self, "dragging", active)
+        self.viewport().update()
 
-    def dragEnterEvent(self, event):
-        if self.isEnabled() and event.mimeData().hasUrls():
-            event.acceptProposedAction()
-            self.highlight(True)
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        last = self.columnCount() - 1
+        fixed = sum(self.columnWidth(column) for column in range(1, last))
+        self.setColumnWidth(last, max(220, (self.viewport().width() - fixed) * 2 // 5))
 
-    def dragLeaveEvent(self, event):
-        self.highlight(False)
+    def mouseReleaseEvent(self, event):
+        super().mouseReleaseEvent(event)
+        if self.rowCount() == 0 and event.button() == Qt.MouseButton.LeftButton:
+            self.browse_requested.emit()
 
-    def dropEvent(self, event):
-        self.highlight(False)
-        if self.isEnabled():
-            self.files_dropped.emit([Path(url.toLocalFile()) for url in event.mimeData().urls()
-                                     if url.isLocalFile()])
-            event.acceptProposedAction()
+    def paintEvent(self, event):
+        super().paintEvent(event)
+        if self.rowCount():
+            return
+        dragging = bool(self.property("dragging"))
+        painter = QPainter(self.viewport())
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        zone = QRectF(self.viewport().rect()).adjusted(0.5, 0.5, -0.5, -0.5)
+        painter.setPen(QPen(QColor(ACCENT if dragging else "#4a6078"), 1, Qt.PenStyle.DashLine))
+        painter.setBrush(QColor(ACCENT_TINT if dragging else "#0e1622"))
+        painter.drawRoundedRect(zone, 8, 8)
+        roomy = zone.height() >= 150
+        top = zone.center().y() - (38 if roomy else 12)
+        if roomy:
+            middle = zone.center().x()
+            arrow = QPainterPath()
+            arrow.moveTo(middle, top)
+            arrow.lineTo(middle, top + 18)
+            arrow.moveTo(middle - 7, top + 11)
+            arrow.lineTo(middle, top + 18)
+            arrow.lineTo(middle + 7, top + 11)
+            arrow.moveTo(middle - 12, top + 18)
+            arrow.lineTo(middle - 12, top + 26)
+            arrow.lineTo(middle + 12, top + 26)
+            arrow.lineTo(middle + 12, top + 18)
+            painter.setPen(QPen(QColor(ACCENT if dragging else MUTED), 1.75, Qt.PenStyle.SolidLine,
+                                Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin))
+            painter.setBrush(Qt.BrushStyle.NoBrush)
+            painter.drawPath(arrow)
+            top += 42
+        title = QFont(self.font())
+        title.setWeight(QFont.Weight.DemiBold)
+        painter.setFont(title)
+        painter.setPen(QColor(TEXT))
+        painter.drawText(QRectF(zone.left(), top, zone.width(), 24), Qt.AlignmentFlag.AlignCenter, self.invitation)
+
+
+class RowDelegate(QStyledItemDelegate):
+    def paint(self, painter, option, index):
+        cell = QStyleOptionViewItem(option)
+        self.initStyleOption(cell, index)
+        text, cell.text = cell.text, ""
+        if index.row() == cell.widget.hovered:
+            cell.state |= QStyle.StateFlag.State_MouseOver
+        else:
+            cell.state &= ~QStyle.StateFlag.State_MouseOver
+        cell.widget.style().drawControl(QStyle.ControlElement.CE_ItemViewItem, cell, painter, cell.widget)
+        painter.save()
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        self.draw(painter, cell, index, text, index.data(Qt.ItemDataRole.UserRole))
+        painter.restore()
+
+    def draw(self, painter, cell, index, text, detail):
+        self.write(painter, cell, QRectF(cell.rect).adjusted(16, 0, -8, 0), text, "", TEXT,
+                   Qt.TextElideMode.ElideRight)
+
+    def write(self, painter, cell, area, text, detail, color, elide):
+        middle = area.center().y()
+        painter.setFont(cell.font)
+        painter.setPen(QColor(color))
+        text = QFontMetricsF(cell.font).elidedText(text, elide, area.width())
+        line = QRectF(area.left(), middle - 20, area.width(), 20) if detail else area
+        painter.drawText(line, Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter, text)
+        if detail:
+            small = QFont(cell.font)
+            small.setPixelSize(12)
+            painter.setFont(small)
+            painter.setPen(QColor(MUTED))
+            detail = QFontMetricsF(small).elidedText(detail, Qt.TextElideMode.ElideRight, area.width())
+            painter.drawText(QRectF(area.left(), middle, area.width(), 18),
+                             Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter, detail)
+        return line
+
+
+class NameDelegate(RowDelegate):
+    def draw(self, painter, cell, index, name, detail):
+        area = QRectF(cell.rect).adjusted(14, 0, -8, 0)
+        if cell.state & QStyle.StateFlag.State_Selected:
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(QColor(ACCENT))
+            painter.drawRoundedRect(QRectF(cell.rect.left() + 2, area.center().y() - 9, 3, 18), 1.5, 1.5)
+        self.write(painter, cell, area, name, detail, TEXT, Qt.TextElideMode.ElideMiddle)
+
+
+class StatusDelegate(RowDelegate):
+    def draw(self, painter, cell, index, state, detail):
+        color = index.data(Qt.ItemDataRole.ForegroundRole).color()
+        area = QRectF(cell.rect).adjusted(32, 0, -12, 0)
+        line = self.write(painter, cell, area, state, detail, color, Qt.TextElideMode.ElideRight)
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(color)
+        painter.drawEllipse(QRectF(cell.rect.left() + 16, line.center().y() - 3.5, 8, 8))
 
 
 class MainWindow(QMainWindow):
@@ -93,158 +211,190 @@ class MainWindow(QMainWindow):
         self.completed = set()
         self.batch_rows = []
         self.worker = None
+        self.parked_focus = None
         self.close_after_cancel = False
         self.setAcceptDrops(True)
         self.update_checker = UpdateChecker(self)
-        self.setWindowTitle(f"murums PS4 PKG Extractor UI · {__version__}")
+        self.settings = user_settings()
+        self.setWindowTitle(f"murums PS4 PKG Extractor UI {__version__}")
         self.setWindowIcon(QIcon(str(asset_path("icon.svg"))))
-        self.resize(1060, 780)
-        self.setMinimumSize(900, 660)
-        self.setStyleSheet(STYLE)
+        self.resize(*fitted_size(1060, 780, self.screen().availableGeometry()))
+        self.setMinimumWidth(900)
+        apply_theme(self)
         self.build_interface()
+        self.restore_output()
         self.update_checker.changed.connect(self.refresh_update_notice)
         self.update_actions()
 
     def build_interface(self):
         central = QWidget()
         self.setCentralWidget(central)
-        layout = QVBoxLayout(central)
-        layout.setContentsMargins(28, 22, 28, 20)
-        layout.setSpacing(13)
-        header = QHBoxLayout()
-        identity = QVBoxLayout()
-        identity.setSpacing(2)
-        identity.addWidget(label("FILE TOOLS", "Brand"))
-        identity.addWidget(label("murums PS4 PKG Extractor UI", "Title"))
-        identity.addWidget(label("Extract PS4 packages into separate folders.", "Subtitle"))
-        header.addLayout(identity, 1)
-        self.update_notice = QPushButton("Update available")
-        self.update_notice.clicked.connect(self.show_about)
-        self.update_notice.hide()
-        header.addWidget(self.update_notice, 0, Qt.AlignmentFlag.AlignTop)
-        about = QPushButton("About")
-        about.setObjectName("Quiet")
-        about.clicked.connect(self.show_about)
-        header.addWidget(about, 0, Qt.AlignmentFlag.AlignTop)
-        layout.addLayout(header)
+        page = QVBoxLayout(central)
+        page.setContentsMargins(0, 0, 0, 0)
+        page.setSpacing(0)
+        body = QVBoxLayout()
+        body.setContentsMargins(24, 16, 24, 20)
+        body.setSpacing(20)
+        page.addLayout(body, 1)
 
-        self.drop_area = DropArea()
-        self.add_button = self.drop_area.add_button
+        toolbar = QHBoxLayout()
+        toolbar.setSpacing(8)
+        self.add_button = QPushButton("Add files…")
+        self.add_button.setAccessibleName("Add PKG files")
         self.add_button.clicked.connect(self.choose_files)
-        self.drop_area.files_dropped.connect(self.add_files)
-        layout.addWidget(self.drop_area)
-        queue_header = QHBoxLayout()
-        self.queue_label = label("Files · 0", "SectionTitle")
-        queue_header.addWidget(self.queue_label, 1)
+        add_shortcut = QShortcut(QKeySequence(QKeySequence.StandardKey.Open), self)
+        add_shortcut.activated.connect(self.choose_files)
+        self.add_button.setToolTip(add_shortcut.key().toString(QKeySequence.SequenceFormat.NativeText))
         self.remove_button = QPushButton("Remove selected")
         self.remove_button.setObjectName("Quiet")
         self.remove_button.clicked.connect(self.remove_selected)
+        remove_key = QKeySequence(QKeySequence.StandardKey.Delete)
+        self.remove_button.setToolTip(remove_key.toString(QKeySequence.SequenceFormat.NativeText))
         self.clear_button = QPushButton("Clear")
         self.clear_button.setObjectName("Quiet")
         self.clear_button.clicked.connect(self.clear_files)
-        queue_header.addWidget(self.remove_button)
-        queue_header.addWidget(self.clear_button)
-        layout.addLayout(queue_header)
+        self.update_notice = QPushButton("Update available")
+        self.update_notice.setObjectName("Notice")
+        self.update_notice.clicked.connect(self.show_about)
+        self.update_notice.hide()
+        about = QPushButton("About")
+        about.setObjectName("Quiet")
+        about.clicked.connect(self.show_about)
+        toolbar.addWidget(self.add_button)
+        toolbar.addWidget(self.remove_button)
+        toolbar.addWidget(self.clear_button)
+        toolbar.addStretch(1)
+        toolbar.addWidget(self.update_notice)
+        toolbar.addWidget(about)
 
-        self.table = QTableWidget(0, 4)
-        self.table.setHorizontalHeaderLabels(["PACKAGE", "TYPE", "STATUS", "RESULT"])
+        queue = QVBoxLayout()
+        queue.setSpacing(12)
+        queue.addLayout(toolbar)
+        self.table = QueueTable(["Package", "Type", "Status"], "Drop PKG files or folders here")
         self.table.setAccessibleName("Packages to extract")
         self.table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
         self.table.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
         self.table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
-        self.table.setAlternatingRowColors(True)
         self.table.setShowGrid(False)
+        self.table.setWordWrap(False)
+        self.table.setItemDelegate(RowDelegate(self.table))
+        self.table.setItemDelegateForColumn(0, NameDelegate(self.table))
+        self.table.setItemDelegateForColumn(2, StatusDelegate(self.table))
+        self.table.browse_requested.connect(self.choose_files)
         self.table.verticalHeader().hide()
-        self.table.verticalHeader().setDefaultSectionSize(44)
+        self.table.verticalHeader().setDefaultSectionSize(48)
+        self.table.horizontalHeader().setHighlightSections(False)
         self.table.horizontalHeader().setDefaultAlignment(
             Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
-        for column in (0, 3):
-            self.table.horizontalHeader().setSectionResizeMode(column, QHeaderView.ResizeMode.Stretch)
-        for column, width in ((1, 85), (2, 120)):
+        self.table.horizontalHeader().setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
+        for column, width in ((1, 104), (2, 220)):
             self.table.horizontalHeader().setSectionResizeMode(column, QHeaderView.ResizeMode.Fixed)
             self.table.setColumnWidth(column, width)
-        self.table.setMinimumHeight(100)
+        self.table.setMinimumHeight(132)
         self.table.itemSelectionChanged.connect(self.update_actions)
-        # macOS labels Backspace as "delete", so both keys remove selected rows.
-        for key in (QKeySequence(QKeySequence.StandardKey.Delete), QKeySequence(Qt.Key.Key_Backspace)):
-            remove_shortcut = QShortcut(key, self.table)
-            remove_shortcut.setContext(Qt.ShortcutContext.WidgetShortcut)
-            remove_shortcut.activated.connect(self.remove_selected)
+        self.table.itemDoubleClicked.connect(lambda item: self.open_result(item.row()))
+        # The delete key of a Mac is Backspace.
+        keys = [(QKeySequence.StandardKey.Delete, self.remove_selected), (Qt.Key.Key_Backspace, self.remove_selected),
+                (Qt.Key.Key_Return, self.open_current_result), (Qt.Key.Key_Enter, self.open_current_result)]
+        for key, action in keys:
+            shortcut = QShortcut(QKeySequence(key), self.table)
+            shortcut.setContext(Qt.ShortcutContext.WidgetShortcut)
+            shortcut.activated.connect(action)
         self.details = QPlainTextEdit()
         self.details.setReadOnly(True)
         self.details.setAccessibleName("Extraction details")
         self.details.setMaximumBlockCount(3000)
-        self.details.setMinimumHeight(70)
+        self.details.setMinimumHeight(72)
         self.details.hide()
-        splitter = QSplitter(Qt.Orientation.Vertical)
-        splitter.addWidget(self.table)
-        splitter.addWidget(self.details)
-        splitter.setChildrenCollapsible(False)
-        splitter.setStretchFactor(0, 3)
-        splitter.setStretchFactor(1, 1)
-        layout.addWidget(splitter, 1)
+        self.splitter = QSplitter(Qt.Orientation.Vertical)
+        self.splitter.addWidget(self.table)
+        self.splitter.addWidget(self.details)
+        self.splitter.setChildrenCollapsible(False)
+        self.splitter.setStretchFactor(0, 3)
+        self.splitter.setStretchFactor(1, 2)
+        self.details_sized = False
+        queue.addWidget(self.splitter, 1)
+        body.addLayout(queue, 1)
 
-        panel = QFrame()
-        panel.setObjectName("OutputPanel")
-        output_layout = QVBoxLayout(panel)
-        output_layout.setContentsMargins(14, 11, 14, 11)
-        output_layout.setSpacing(6)
-        output_label = label("Output folder", "SectionTitle")
-        output_layout.addWidget(output_label)
+        output = QVBoxLayout()
+        output.setSpacing(8)
+        output_label = text_label("Output folder", "Heading")
+        output.addWidget(output_label)
         output_row = QHBoxLayout()
+        output_row.setSpacing(8)
         self.output_edit = QLineEdit()
-        self.output_edit.setPlaceholderText("Choose a PKG output folder")
         self.output_edit.setAccessibleName("Output folder")
+        # The field would otherwise take a dropped file as file:// text.
+        self.output_edit.setAcceptDrops(False)
         output_label.setBuddy(self.output_edit)
         self.output_edit.textChanged.connect(self.output_changed)
+        self.output_edit.textEdited.connect(lambda text: self.settings.setValue("output", text))
         output_row.addWidget(self.output_edit, 1)
         self.browse_button = QPushButton("Browse…")
         self.browse_button.clicked.connect(self.choose_output)
         output_row.addWidget(self.browse_button)
-        output_layout.addLayout(output_row)
-        self.output_hint = label(OUTPUT_HINT, "Hint")
-        output_layout.addWidget(self.output_hint)
-        layout.addWidget(panel)
+        self.open_button = QPushButton("Open folder")
+        self.open_button.setAccessibleName("Open output folder")
+        self.open_button.clicked.connect(self.open_output)
+        output_row.addWidget(self.open_button)
+        output.addLayout(output_row)
+        self.output_hint = text_label("Enter a full folder path.", "Warning")
+        output.addWidget(self.output_hint)
+        body.addLayout(output)
+
         self.progress = QProgressBar()
         self.progress.setRange(0, 100)
         self.progress.setValue(0)
         self.progress.setTextVisible(False)
         self.progress.setAccessibleName("Overall extraction progress")
-        layout.addWidget(self.progress)
-        actions = QHBoxLayout()
+        page.addWidget(self.progress)
+        footer = QFrame()
+        footer.setObjectName("Footer")
+        actions = QHBoxLayout(footer)
+        actions.setContentsMargins(24, 12, 24, 12)
+        actions.setSpacing(8)
+        self.status_label = text_label("")
         self.details_button = QPushButton("Show details")
         self.details_button.setObjectName("Quiet")
         self.details_button.clicked.connect(self.toggle_details)
-        self.open_button = QPushButton("Open output folder")
-        self.open_button.setObjectName("Quiet")
-        self.open_button.clicked.connect(self.open_output)
+        self.details.textChanged.connect(self.refresh_details_button)
+        self.refresh_details_button()
         self.cancel_button = QPushButton("Cancel")
         self.cancel_button.clicked.connect(self.cancel_extraction)
         self.cancel_button.hide()
         self.extract_button = QPushButton("Extract PKG")
         self.extract_button.setObjectName("Primary")
         self.extract_button.clicked.connect(self.start_extraction)
+        actions.addWidget(self.status_label, 1)
         actions.addWidget(self.details_button)
-        actions.addWidget(self.open_button)
-        actions.addStretch()
         actions.addWidget(self.cancel_button)
         actions.addWidget(self.extract_button)
-        layout.addLayout(actions)
-        self.status_label = label("Add PKG files to get started.", "Hint", True)
-        layout.addWidget(self.status_label)
-        order = [self.add_button, self.table, self.remove_button, self.clear_button,
-                 self.output_edit, self.browse_button, self.extract_button, self.cancel_button,
-                 self.details_button, self.open_button, about]
+        page.addWidget(footer)
+        order = [self.add_button, self.remove_button, self.clear_button, self.update_notice, about,
+                 self.table, self.output_edit, self.browse_button, self.open_button,
+                 self.details_button, self.cancel_button, self.extract_button]
         for before, after in zip(order, order[1:]):
             QWidget.setTabOrder(before, after)
 
+    def restore_output(self):
+        # Only a folder the user chose is remembered.
+        remembered = str(self.settings.value("output", ""))
+        try:
+            if remembered and Path(remembered).expanduser().is_dir():
+                self.output_edit.setText(remembered)
+        except (OSError, ValueError, RuntimeError):
+            pass
+
     def choose_files(self):
+        if self.worker is not None:
+            return
         paths, _ = QFileDialog.getOpenFileNames(self, "Add PS4 packages", "", "PS4 packages (*.pkg)")
         self.add_files([Path(path) for path in paths])
 
     def add_files(self, paths):
         if self.worker is not None:
             return
+        previous_count = len(self.sources)
         skipped = 0
         for path in expand_folders(paths, {".pkg"}):
             try:
@@ -255,38 +405,47 @@ class MainWindow(QMainWindow):
             except (OSError, ValueError):
                 skipped += 1
                 continue
-            kind = "—"
+            kind = ""
+            state, result = "Ready", ""
             tooltip = str(path)
+            title = ""
             try:
                 info = read_package(path)
                 kind = info.kind
-                tooltip += f"\n{info.title_id} · {info.title}"
+                # Titles may hold line breaks.
+                title = f"{info.title_id} - {' '.join(info.title.split())}"
+                tooltip += f"\n{title}"
             except PackageError as error:
+                state, result = "Invalid", str(error)
                 tooltip += f"\n{error}"
             self.sources.append(path)
             row = self.table.rowCount()
             self.table.insertRow(row)
-            for column, text in enumerate((path.name, kind, "Ready", "—")):
+            for column, text in enumerate((path.name, kind, "")):
                 self.table.setItem(row, column, QTableWidgetItem(text))
-            self.table.item(row, 0).setToolTip(tooltip)
+            self.table.item(row, 0).setToolTip(plain_tip(tooltip))
+            self.table.item(row, 0).setData(Qt.ItemDataRole.UserRole, title)
+            self.set_row(row, state, result)
         if self.sources and not self.output_edit.text():
             self.output_edit.setText(str(self.sources[0].parent))
-        self.results.clear()
-        self.queue_label.setText(f"Files · {len(self.sources)}")
-        self.status_label.setText(f"Queued: {len(self.sources)}" +
-                                  (f" · Skipped: {skipped} duplicates or non-PKG files" if skipped else ""))
+        if len(self.sources) != previous_count:
+            self.results.clear()
+            self.progress.setValue(0)
+        self.status_label.setText(f"{skipped} skipped" if skipped else "")
         self.update_actions()
 
     def remove_selected(self):
         if self.worker is not None:
             return
-        for row in sorted({index.row() for index in self.table.selectedIndexes()}, reverse=True):
+        rows = sorted({index.row() for index in self.table.selectedIndexes()}, reverse=True)
+        for row in rows:
             self.sources.pop(row)
             self.table.removeRow(row)
         self.completed &= set(self.sources)
-        self.results.clear()
-        self.queue_label.setText(f"Files · {len(self.sources)}")
-        self.status_label.setText(f"Queued: {len(self.sources)}")
+        if rows:
+            self.results.clear()
+            self.progress.setValue(0)
+        self.status_label.clear()
         self.update_actions()
 
     def clear_files(self):
@@ -298,14 +457,14 @@ class MainWindow(QMainWindow):
         self.table.setRowCount(0)
         self.details.clear()
         self.progress.setValue(0)
-        self.queue_label.setText("Files · 0")
-        self.status_label.setText("Add PKG files to get started.")
+        self.status_label.clear()
         self.update_actions()
 
     def choose_output(self):
         path = QFileDialog.getExistingDirectory(self, "Choose output folder", self.output_edit.text())
         if path:
             self.output_edit.setText(path)
+            self.settings.setValue("output", path)
 
     def output_changed(self):
         # Results in another folder do not count as done for the new one.
@@ -323,11 +482,9 @@ class MainWindow(QMainWindow):
         except (OSError, ValueError, RuntimeError):
             existing = False
             valid_output = False
-        if not output_text or valid_output:
-            self.output_hint.setText(OUTPUT_HINT)
-        else:
-            self.output_hint.setText("Enter a full folder path or choose Browse…")
-        self.drop_area.setEnabled(not busy)
+        set_flag(self.output_edit, "warning", bool(output_text) and not valid_output)
+        self.output_hint.setVisible(bool(output_text) and not valid_output)
+        self.add_button.setEnabled(not busy)
         self.output_edit.setEnabled(not busy)
         self.browse_button.setEnabled(not busy)
         self.remove_button.setEnabled(not busy and bool(self.table.selectedIndexes()))
@@ -335,6 +492,8 @@ class MainWindow(QMainWindow):
         self.extract_button.setEnabled(not busy and bool(self.sources) and valid_output)
         self.open_button.setEnabled(existing)
         self.cancel_button.setVisible(busy)
+        if busy:
+            return
         done = sum(path in self.completed for path in self.sources)
         if self.sources and done == len(self.sources):
             self.extract_button.setText("Extract again")
@@ -347,13 +506,13 @@ class MainWindow(QMainWindow):
         self.results.clear()
         self.details.clear()
         self.progress.setRange(0, 0)
-        # Only unfinished rows run again; a fully extracted queue extracts every package once more.
+        # A fully extracted queue runs again as a whole.
         self.batch_rows = [row for row, path in enumerate(self.sources) if path not in self.completed]
         if not self.batch_rows:
             self.completed.clear()
             self.batch_rows = list(range(len(self.sources)))
         for row in self.batch_rows:
-            self.set_row(row, "Waiting", "—")
+            self.set_row(row, "Waiting")
         batch = [self.sources[row] for row in self.batch_rows]
         self.worker = ExtractionWorker(batch, Path(self.output_edit.text()), self, self.extractor_command)
         self.worker.file_started.connect(self.file_started)
@@ -362,12 +521,15 @@ class MainWindow(QMainWindow):
         self.worker.file_finished.connect(self.file_finished)
         self.worker.finished.connect(self.batch_finished)
         self.cancel_button.setEnabled(True)
-        self.status_label.setText("Reading package…")
+        self.status_label.setText("Extracting…")
+        returning = self.extract_button.hasFocus()
         self.update_actions()
+        # Qt moves the focus off the disabled button, so it is brought back after the batch.
+        self.parked_focus = QApplication.focusWidget() if returning else None
         self.worker.start()
 
     def batch_row(self, index):
-        # Worker signals count within the running batch; outside a batch they are queue rows.
+        # Worker signals count within the running batch.
         return self.batch_rows[index] if self.batch_rows else index
 
     def batch_size(self):
@@ -375,37 +537,45 @@ class MainWindow(QMainWindow):
 
     def file_started(self, index):
         row = self.batch_row(index)
-        self.set_row(row, "Extracting", "—")
+        self.set_row(row, "Extracting")
         self.progress.setRange(0, 0)
-        self.status_label.setText(f"Extracting {index + 1} of {self.batch_size()} · {self.sources[row].name}")
+        self.status_label.setText(f"Extracting {index + 1} of {self.batch_size()}")
 
     def update_progress(self, index, current, total):
         self.progress.setRange(0, 100)
         percent = min(99, int(current * 100 / max(total, 1)))
         self.progress.setValue(int((index * 100 + percent) / self.batch_size()))
-        self.status_label.setText(f"Package {index + 1} of {self.batch_size()} · Entry {current:,} of {total:,}")
+        item = self.table.item(self.batch_row(index), 2)
+        if item.data(Qt.ItemDataRole.UserRole) != f"{percent}%":
+            item.setData(Qt.ItemDataRole.UserRole, f"{percent}%")
 
-    def set_row(self, row, state, result):
-        colors = {"Extracted": "#73e0be", "Failed": "#ffb4b4",
-                  "Cancelled": "#d7bd8a", "Extracting": "#70cfee"}
-        self.table.item(row, 2).setText(state)
-        self.table.item(row, 2).setForeground(QColor(colors.get(state, "#a7bbce")))
-        self.table.item(row, 3).setText(result)
+    def set_row(self, row, state, result=""):
+        colors = {"Extracted": ACCENT, "Failed": "#ffb4b4", "Invalid": "#ffb4b4",
+                  "Cancelled": WARNING, "Extracting": "#70cfee"}
+        item = self.table.item(row, 2)
+        item.setText(state)
+        item.setForeground(QColor(colors.get(state, MUTED)))
+        item.setData(Qt.ItemDataRole.UserRole, result)
+        item.setData(Qt.ItemDataRole.AccessibleTextRole, f"{state}: {result}" if result else state)
+        item.setData(OUTPUT_ROLE, None)
+        item.setToolTip(plain_tip(result))
 
     def file_finished(self, index, state, detail):
         row = self.batch_row(index)
         self.results[row] = state
         if state == "Extracted":
             self.completed.add(self.sources[row])
-        self.set_row(row, state, Path(detail).name if state == "Extracted" else detail)
-        self.table.item(row, 3).setToolTip(detail)
-        self.details.appendPlainText(f"{state} · {self.sources[row].name}\n{detail}\n")
+        reason = detail.removeprefix("Cannot extract PKG file : ").removeprefix("Cannot open PKG file : ")
+        self.set_row(row, state, Path(detail).name if state == "Extracted" else reason)
+        self.table.item(row, 2).setToolTip(plain_tip(detail))
+        if state == "Extracted":
+            self.table.item(row, 2).setData(OUTPUT_ROLE, detail)
+        self.details.appendPlainText(f"{state}: {self.sources[row].name}\n{detail}\n")
         self.progress.setRange(0, 100)
         if state != "Cancelled":
             self.progress.setValue(int((index + 1) * 100 / self.batch_size()))
         if state == "Failed":
-            self.details.show()
-            self.details_button.setText("Hide details")
+            self.show_details(True)
 
     def batch_finished(self):
         worker = self.worker
@@ -415,8 +585,14 @@ class MainWindow(QMainWindow):
         states = list(self.results.values())
         counts = [f"{states.count(state)} {state.lower()}" for state in ("Extracted", "Failed", "Cancelled")
                   if states.count(state)]
-        self.status_label.setText(" · ".join(counts) or "Nothing extracted.")
+        self.status_label.setText(", ".join(counts) or "Nothing extracted.")
+        if "Cancelled" in states:
+            # A cancelled package would leave its partial progress in the bar.
+            self.progress.setValue(int((len(states) - states.count("Cancelled")) * 100 / len(states)))
         self.update_actions()
+        if self.parked_focus is not None and QApplication.focusWidget() is self.parked_focus:
+            self.extract_button.setFocus(Qt.FocusReason.TabFocusReason)
+        self.parked_focus = None
         if self.close_after_cancel:
             self.close()
 
@@ -424,17 +600,39 @@ class MainWindow(QMainWindow):
         if self.worker is not None:
             self.worker.cancel()
             self.cancel_button.setEnabled(False)
-            self.status_label.setText("Cancelling… Keeping completed results.")
+            self.status_label.setText("Cancelling…")
 
     def toggle_details(self):
-        visible = not self.details.isVisible()
+        self.show_details(not self.details.isVisible())
+
+    def show_details(self, visible):
         self.details.setVisible(visible)
         self.details_button.setText("Hide details" if visible else "Show details")
+        self.refresh_details_button()
+        if visible and not self.details_sized:
+            # The splitter would give a newly shown pane only its minimum height.
+            height = self.splitter.height()
+            self.splitter.setSizes([height * 3 // 5, height * 2 // 5])
+            self.details_sized = True
+
+    def refresh_details_button(self):
+        self.details_button.setEnabled(self.details.isVisible() or not self.details.document().isEmpty())
 
     def open_output(self):
-        path = str(Path(self.output_edit.text()).expanduser().resolve())
-        if not QDesktopServices.openUrl(QUrl.fromLocalFile(path)):
-            self.status_label.setText("Could not open folder. Copy the output path above.")
+        self.open_folder(str(Path(self.output_edit.text()).expanduser().resolve()))
+
+    def open_current_result(self):
+        self.open_result(self.table.currentRow())
+
+    def open_result(self, row):
+        folder = self.table.item(row, 2).data(OUTPUT_ROLE) if row >= 0 else None
+        if folder:
+            self.open_folder(folder)
+
+    def open_folder(self, path):
+        # The system would run a file that took the place of the folder.
+        if not Path(path).is_dir() or not QDesktopServices.openUrl(QUrl.fromLocalFile(path)):
+            self.status_label.setText("Could not open the folder.")
 
     def show_about(self):
         dialog = AboutDialog(self.update_checker, self)
@@ -445,17 +643,21 @@ class MainWindow(QMainWindow):
         self.update_notice.setVisible(self.update_checker.release is not None)
 
     def dragEnterEvent(self, event):
-        # Drops outside the drop area, such as onto the package list, add files too.
         if self.worker is None and event.mimeData().hasUrls():
             event.acceptProposedAction()
+            self.table.highlight(True)
+
+    def dragLeaveEvent(self, event):
+        self.table.highlight(False)
 
     def dropEvent(self, event):
+        self.table.highlight(False)
         if self.worker is None:
             self.add_files([Path(url.toLocalFile()) for url in event.mimeData().urls() if url.isLocalFile()])
             event.acceptProposedAction()
 
     def changeEvent(self, event):
-        # Recheck the output folder after it was created or removed in another app.
+        # Another app may have created or removed the output folder.
         if event.type() == QEvent.Type.ActivationChange and self.isActiveWindow():
             self.update_actions()
         super().changeEvent(event)

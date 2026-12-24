@@ -3,7 +3,7 @@ import struct
 
 import pytest
 
-from tests.fixtures import write_license_pkg, write_pkg
+from tests.fixtures import make_sfo, write_hidden_sfo_pkg, write_license_pkg, write_pkg
 
 
 def implementation():
@@ -115,3 +115,64 @@ def test_zero_declared_size_requires_dlc_metadata(tmp_path):
     metadata = implementation()
     with pytest.raises(metadata.PackageError):
         metadata.read_package(write_license_pkg(tmp_path, category="gd"))
+
+
+def test_rejects_entries_that_repeat_one_range(tmp_path):
+    metadata = implementation()
+    path = write_pkg(tmp_path, extra_data=bytes(0x8000), extra_entries=3)
+    with pytest.raises(metadata.PackageError, match="larger than the package"):
+        metadata.read_package(path)
+
+
+def test_reads_the_sfo_listed_in_the_entry_table(tmp_path):
+    metadata = implementation()
+    path, listed = write_hidden_sfo_pkg(tmp_path)
+    info = metadata.read_package(path)
+    assert info.kind == "Game"
+    assert info.sfo == listed
+
+
+@pytest.mark.parametrize("extra", [
+    [("UNKNOWN_KIND", 0x0104, bytes(4))],
+    [("SHORT_NUMBER", 0x0404, bytes(2))],
+    [("ATTRIBUTE", 0x0404, bytes(4)), ("ATTRIBUTE", 0x0404, bytes(4))],
+    [("PUBTOOLINFO", 0x0204, b"unterminated")],
+])
+def test_rejects_malformed_sfo_values(tmp_path, extra):
+    metadata = implementation()
+    with pytest.raises(metadata.PackageError):
+        metadata.read_package(write_pkg(tmp_path, sfo=make_sfo(extra=extra)))
+
+
+def test_accepts_numbers_and_binary_sfo_values(tmp_path):
+    metadata = implementation()
+    extra = [("ATTRIBUTE", 0x0404, bytes(4)), ("PARAMS", 0x0004, b""), ("DETAIL", 0x0004, b"\x01\x02\x03")]
+    info = metadata.read_package(write_pkg(tmp_path, sfo=make_sfo(extra=extra)))
+    assert info.title == "Example package"
+
+
+@pytest.mark.parametrize("category", ["g\nd", "gd\x7f", "g\u00e9"])
+def test_rejects_category_that_is_not_plain_text(tmp_path, category):
+    metadata = implementation()
+    with pytest.raises(metadata.PackageError):
+        metadata.read_package(write_pkg(tmp_path, category=category))
+
+
+def test_rejects_category_stored_as_binary(tmp_path):
+    metadata = implementation()
+    sfo = bytearray(make_sfo())
+    struct.pack_into("<H", sfo, 22, 0x0004)
+    with pytest.raises(metadata.PackageError):
+        metadata.read_package(write_pkg(tmp_path, sfo=bytes(sfo)))
+
+
+def test_text_ends_at_the_first_terminator(tmp_path):
+    metadata = implementation()
+    info = metadata.read_package(write_pkg(tmp_path, sfo=make_sfo(title="Shown\0hidden")))
+    assert info.title == "Shown"
+
+
+def test_limits_the_title_length(tmp_path):
+    metadata = implementation()
+    info = metadata.read_package(write_pkg(tmp_path, sfo=make_sfo(title="A" * 100_000)))
+    assert info.title == "A" * 128

@@ -7,7 +7,8 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 import pytest
-from PySide6.QtCore import QUrl
+from PySide6.QtCore import QTimer, QUrl
+from PySide6.QtNetwork import QNetworkRequest
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication
 
@@ -37,7 +38,7 @@ def app():
 
 @pytest.fixture
 def server():
-    response = {"status": 200, "body": json.dumps(release_data()).encode(), "requests": []}
+    response = {"status": 200, "body": json.dumps(release_data()).encode(), "delay": 0, "requests": []}
 
     class Handler(BaseHTTPRequestHandler):
         def do_GET(self):
@@ -45,9 +46,15 @@ def server():
                 "path": self.path, "user_agent": self.headers.get("User-Agent"),
                 "content_length": self.headers.get("Content-Length"),
             })
-            self.send_response(response["status"])
-            self.end_headers()
-            self.wfile.write(response["body"])
+            time.sleep(response["delay"])
+            try:
+                self.send_response(response["status"])
+                if response["status"] == 302:
+                    self.send_header("Location", "/elsewhere")
+                self.end_headers()
+                self.wfile.write(response["body"])
+            except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+                pass
 
         def log_message(self, *args):
             pass
@@ -112,9 +119,11 @@ def test_update_http_status_is_reported(app, server, status, state):
     updates.deleteLater()
 
 
-def test_invalid_update_response_can_be_retried(app, server):
+@pytest.mark.parametrize("body", [b"not json", b"[]", b"{}", b"x" * (1024 * 1024 + 1)],
+                         ids=["invalid-json", "array", "missing-fields", "oversized"])
+def test_invalid_update_response_can_be_retried(app, server, body):
     endpoint, response = server
-    response["body"] = b"not json"
+    response["body"] = body
     updates = UpdateChecker(endpoint=endpoint)
     updates.check()
     finish_check(updates)
@@ -123,6 +132,22 @@ def test_invalid_update_response_can_be_retried(app, server):
     updates.check()
     finish_check(updates)
     assert updates.state == "current"
+    updates.deleteLater()
+
+
+def test_update_timeout_leaves_event_loop_responsive(app, server):
+    endpoint, response = server
+    response["delay"] = 0.4
+    updates = UpdateChecker(endpoint=endpoint, timeout_ms=100)
+    ticks = []
+    timer = QTimer()
+    timer.timeout.connect(lambda: ticks.append(True))
+    timer.start(10)
+    updates.check()
+    finish_check(updates)
+    timer.stop()
+    assert ticks and updates.state == "error"
+    assert "timed out" in updates.message
     updates.deleteLater()
 
 
@@ -153,11 +178,46 @@ def test_intel_macos_uses_release_page(architectures):
     assert release.release_url == f"{REPOSITORY}/releases/tag/v0.1.1"
 
 
-def test_update_links_from_another_repository_are_rejected():
+@pytest.mark.parametrize("url", ["https://github.com/other/project/releases/tag/v0.1.1",
+                                 "https://github.com.evil.example/release", "file:///C:/evil.exe"])
+def test_update_links_from_another_repository_are_rejected(url):
     data = release_data("0.1.1")
-    data["html_url"] = "https://github.com/other/project/releases/tag/v0.1.1"
+    data["html_url"] = url
     with pytest.raises(ValueError, match="Unexpected release location"):
         parse_release(data, "0.1.0")
+
+
+@pytest.mark.parametrize("version", ["0.1.0", "0.0.9"])
+def test_current_or_older_release_is_not_an_update(version):
+    assert parse_release(release_data(version), "0.1.0") is None
+
+
+def test_release_versions_compare_numerically():
+    assert parse_release(release_data("0.10.0"), "0.9.0").version == "0.10.0"
+
+
+@pytest.mark.parametrize("flag", ["draft", "prerelease"])
+def test_unstable_releases_are_ignored(flag):
+    data = release_data("0.1.1")
+    data[flag] = True
+    assert parse_release(data, "0.1.0") is None
+
+
+@pytest.mark.parametrize("tag", ["v0.1.1-beta", "../../setup.exe", "<b>0.1.1</b>", None])
+def test_invalid_release_tag_is_rejected(tag):
+    data = release_data("0.1.1")
+    data["tag_name"] = tag
+    with pytest.raises(ValueError, match="Invalid stable release version"):
+        parse_release(data, "0.1.0")
+
+
+def test_unsafe_asset_or_unmatched_platform_uses_release_page():
+    data = release_data("0.1.1")
+    data["assets"][0]["browser_download_url"] = "https://evil.example/update.exe"
+    release = parse_release(data, "0.1.0", "win32", "AMD64")
+    assert release.download_url == ""
+    assert release.release_url == data["html_url"]
+    assert parse_release(release_data("0.1.1"), "0.1.0", "linux", "aarch64").download_url == ""
 
 
 def test_about_refreshes_update_actions_and_opens_selected_url(app, monkeypatch):
@@ -176,3 +236,31 @@ def test_about_refreshes_update_actions_and_opens_selected_url(app, monkeypatch)
     about.open_release()
     assert opened == [updates.release.download_url, updates.release.release_url]
     about.close()
+
+
+def test_update_check_follows_no_redirect(app, server):
+    endpoint, response = server
+    response["status"] = 302
+    updates = UpdateChecker(endpoint=endpoint)
+    updates.check()
+    finish_check(updates)
+    assert updates.state == "error"
+    assert [request["path"] for request in response["requests"]] == ["/latest"]
+    updates.deleteLater()
+
+
+def test_update_request_stays_on_http1(app, server, monkeypatch):
+    endpoint, _ = server
+    updates = UpdateChecker(endpoint=endpoint)
+    allowed = []
+    send_request = updates.manager.get
+
+    def record(request):
+        allowed.append(request.attribute(QNetworkRequest.Attribute.Http2AllowedAttribute))
+        return send_request(request)
+
+    monkeypatch.setattr(updates.manager, "get", record)
+    updates.check()
+    finish_check(updates)
+    assert allowed == [False]
+    updates.deleteLater()

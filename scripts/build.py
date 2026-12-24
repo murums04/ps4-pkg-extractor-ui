@@ -19,7 +19,6 @@ def main():
     if sys.platform == "win32":
         run("scripts/collect_windows_backend_licenses.py")
     run("-m", "pytest", "-q")
-    run("scripts/prepare_assets.py")
     environment = os.environ.copy()
     environment["PYINSTALLER_CONFIG_DIR"] = str(ROOT / ".work" / "pyinstaller-cache")
     environment["TEMP"] = environment["TMP"] = str(ROOT / ".work" / "tmp")

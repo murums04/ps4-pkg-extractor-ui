@@ -42,6 +42,13 @@ def test_failed_process_never_publishes_output(tmp_path, mode):
     assert list((tmp_path / "out").iterdir()) == []
 
 
+def test_crashed_extractor_names_a_possibly_damaged_package(tmp_path):
+    backend = implementation()
+    with pytest.raises(backend.ExtractionError, match=r"crashed \(code (-9|0xc0000005)\).*damaged"):
+        backend.extract_package(write_pkg(tmp_path), tmp_path / "out", command("killed"))
+    assert list((tmp_path / "out").iterdir()) == []
+
+
 def test_cancel_stops_child_and_removes_partial_output(tmp_path):
     backend = implementation()
     source = write_pkg(tmp_path)

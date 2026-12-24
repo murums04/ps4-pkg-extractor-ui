@@ -23,11 +23,11 @@ class ExtractionCancelled(ExtractionError):
 
 def bundled_command() -> list[str]:
     if sys.platform == "win32" and sys.getwindowsversion().build < 18362:
-        raise ExtractionError("The extractor requires Windows 10 version 1903 or later for Unicode paths.")
+        raise ExtractionError("The extractor requires Windows 10 version 1903 or later.")
     name = "pkg_extractor.exe" if sys.platform == "win32" else "pkg_extractor"
     executable = resource_root() / "backend" / name
     if not executable.is_file():
-        raise ExtractionError("The bundled extractor was not found. Reinstall or re-extract the complete app.")
+        raise ExtractionError("The extractor is missing. Reinstall the app.")
     return [str(executable)]
 
 
@@ -95,6 +95,10 @@ def run_extractor(command, source, staging, working_directory, cancel, progress,
             raise ExtractionCancelled("Extraction cancelled.")
         if failure:
             raise ExtractionError(failure)
+        if exit_code < 0 or exit_code >= 0xC0000000:
+            # A signal or an NTSTATUS code means a crash.
+            code = exit_code if exit_code < 0 else f"{exit_code:#x}"
+            raise ExtractionError(f"The extractor crashed (code {code}). The package may be damaged or unsupported.")
         if exit_code != 0:
             raise ExtractionError(f"The extractor stopped with code {exit_code}. See details.")
         if not complete or (total and current != total):
@@ -116,7 +120,7 @@ def run_extractor(command, source, staging, working_directory, cancel, progress,
 
 
 def check_free_space(output: Path, required: int):
-    # The extracted payload is roughly the PFS image size; the margin avoids rejecting borderline cases.
+    # The payload is roughly the PFS image size.
     free = shutil.disk_usage(output).free
     if free < required * 9 // 10:
         raise ExtractionError(f"Not enough free space: about {required / 1e9:.1f} GB needed, "
@@ -181,10 +185,10 @@ def extract_package(source: Path, output: Path, command=None, cancel=None,
         payload = staging / "payload"
         payload.mkdir()
         working_directory = staging / "engine-work"
-        # Upstream's static initializer uses this portable folder instead of the emulator profile.
+        # Upstream's start-up code uses this folder instead of the emulator profile.
         (working_directory / "user").mkdir(parents=True)
         log(f"Input: {info.source}")
-        log(f"{info.kind} · {info.title_id} · {info.title}")
+        log(f"{info.kind}: {info.title_id} - {info.title}")
         _, total = run_extractor(command, info.source, payload, working_directory, cancel, progress, log)
         after = info.source.stat()
         if (before.st_size, before.st_mtime_ns) != (after.st_size, after.st_mtime_ns):
@@ -202,7 +206,7 @@ def extract_package(source: Path, output: Path, command=None, cancel=None,
         raise ExtractionError(str(error)) from error
     finally:
         if staging is not None and not preserve_staging:
-            # Report cleanup problems without replacing the extraction result or its error.
+            # A cleanup problem must not replace the result or its error.
             problem = remove_staging(staging, output)
             if problem:
                 log(problem)
@@ -219,7 +223,7 @@ def remove_staging(staging: Path, output: Path, attempts: int = 5) -> str | None
             shutil.rmtree(staging)
             return None
         except OSError as error:
-            # Scanners and indexers often lock freshly written files for a moment.
+            # Scanners lock new files for a moment.
             problem = f"Partial output remains at {staging}: {error}"
             if attempt + 1 < attempts:
                 time.sleep(0.2)

@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.2.0
+
+- New interface with a clearer package list, a progress line and one action bar.
+- Ctrl+O (Cmd+O on macOS) adds files.
+- Return or a double click opens the folder of an extracted package.
+- The output folder is remembered.
+- Damaged packages are rejected instead of crashing the extractor.
+- Smaller downloads: the packages contain only the files the app loads.
+- Updated Qt to 6.11.3.
+
 ## 0.1.2
 
 - Queue: adding packages after a batch extracts only new packages; "Extract remaining" skips extracted packages.

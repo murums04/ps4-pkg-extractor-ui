@@ -73,10 +73,13 @@ def main():
     if args.check_ui:
         def record_ui():
             try:
+                from PySide6.QtNetwork import QSslSocket
                 from .backend import bundled_command
                 with args.check_ui.open("x", encoding="utf-8") as report:
                     json.dump({"visible": window.isVisible(), "width": window.width(),
                                "height": window.height(), "platform": application.platformName(),
+                               "icon": not window.windowIcon().pixmap(32, 32).isNull(),
+                               "tls": QSslSocket.activeBackend() if QSslSocket.supportsSsl() else "",
                                "extractor": bundled_command()[0]}, report)
                 application.exit(0)
             except (OSError, ExtractionError):

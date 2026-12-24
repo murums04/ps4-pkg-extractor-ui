@@ -75,8 +75,8 @@ class UpdateChecker(QObject):
         self.reply = None
         self.body = bytearray()
         self.failure_message = ""
-        self.state = "idle" if endpoint else "unpublished"
-        self.message = "Check GitHub for updates." if endpoint else "No public release yet."
+        self.state = "idle"
+        self.message = "Check GitHub for updates."
         self.release = None
         self.deadline = QTimer(self)
         self.deadline.setSingleShot(True)
@@ -90,8 +90,7 @@ class UpdateChecker(QObject):
         return self.reply is not None
 
     def start_automatic_check(self):
-        if self.endpoint:
-            self.startup_timer.start(1200)
+        self.startup_timer.start(1200)
 
     def set_status(self, state, message):
         self.state = state
@@ -100,9 +99,6 @@ class UpdateChecker(QObject):
 
     def check(self):
         self.startup_timer.stop()
-        if not self.endpoint:
-            self.set_status("unpublished", "No public release yet.")
-            return
         if self.busy:
             return
         self.body.clear()
@@ -112,6 +108,8 @@ class UpdateChecker(QObject):
         request.setRawHeader(b"User-Agent", f"ps4-pkg-extractor-ui/{__version__}".encode("ascii"))
         request.setAttribute(QNetworkRequest.Attribute.RedirectPolicyAttribute,
                              QNetworkRequest.RedirectPolicy.ManualRedirectPolicy)
+        # Qt's HTTP/2 code has had security flaws, and one request does not need it.
+        request.setAttribute(QNetworkRequest.Attribute.Http2AllowedAttribute, False)
         self.reply = self.manager.get(request)
         self.reply.setReadBufferSize(MAX_RESPONSE_BYTES + 1)
         self.reply.readyRead.connect(self.read_response)
@@ -143,7 +141,7 @@ class UpdateChecker(QObject):
         elif status in (403, 429):
             self.set_status("error", "GitHub rate limit. Retry later.")
         elif status != 200 or error != QNetworkReply.NetworkError.NoError:
-            self.set_status("error", "Cannot reach GitHub. Check your connection; retry.")
+            self.set_status("error", "Cannot reach GitHub. Check your connection.")
         else:
             try:
                 release = parse_release(json.loads(self.body), __version__)
@@ -154,5 +152,5 @@ class UpdateChecker(QObject):
                 if release:
                     self.set_status("available", f"Update available: {release.version}")
                 else:
-                    self.set_status("current", "Up to date (stable).")
+                    self.set_status("current", "Up to date.")
         self.body.clear()

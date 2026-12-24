@@ -135,17 +135,9 @@
       "git_blob": "6b010e3a387928322f22dc85e736b3ab0ff1dff9",
       "sha256": "ab925041145177ee960af02b2ccf4a163a5dc8d398e71decb70661d1bf1a025e"
     },
-    "src/core/file_format/psf.cpp": {
-      "git_blob": "7e0ffc9a3ceaf13471fb894db8c4209770240bb4",
-      "sha256": "a4d430cc03dcf91387a1703e611d1b0371c941eaf6c2277ceec75e09b4ad3b5b"
-    },
     "src/core/file_format/psf.h": {
       "git_blob": "0f66213159757ee7af37709504f8ad78288b23e9",
       "sha256": "dd88587b092fa6d14285a0793ca7e4fdd73ecfa288eee0a732d7c620a2cf2cae"
-    },
-    "src/core/loader.cpp": {
-      "git_blob": "f80bfbb8168cf44ed2e27b1bbfe6c0263cd9cff8",
-      "sha256": "bb027a4b0be84757d32e147eff5aef85bf7b49a408b10309bcab3aee690c9da6"
     },
     "src/core/loader.h": {
       "git_blob": "608970dca85d3bdec6aaa5fa6dbad1e8ba429efe",

@@ -6,6 +6,7 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+import time
 import zipfile
 from pathlib import Path
 
@@ -15,12 +16,11 @@ from pkg_extractor_ui import __version__
 
 PREFIX = f"ps4-pkg-extractor-ui-{__version__}"
 SOURCE_FOLDERS = ("src", "tests", "scripts", "packaging", "assets", "licenses", "vendor", ".github")
-SOURCE_FILES = ("README.md", "LICENSE", "THIRD_PARTY_NOTICES.md", "CHANGELOG.md",
+SOURCE_FILES = ("README.md", "LICENSE", "THIRD_PARTY_NOTICES.md", "CHANGELOG.md", "SECURITY.md",
                 "pyproject.toml", "requirements-build.txt", ".gitignore", ".gitattributes",
-                "docs/building.md", "docs/verification.md", "docs/release-notes.md",
-                "docs/images/logo.png", "docs/images/app.png")
+                "docs/building.md", "docs/images/app.png")
 LINUX_DEPENDENCIES = (
-    "libc6 (>= 2.35), libstdc++6, libgcc-s1, libglib2.0-0, libgl1, libegl1, libopengl0, "
+    "libc6 (>= 2.35), libstdc++6, libgcc-s1, libglib2.0-0, libgl1, libegl1, libopengl0, ca-certificates, "
     "libdbus-1-3, libfontconfig1, libfreetype6, libx11-6, libx11-xcb1, libxext6, "
     "libxcb1, libxcb-cursor0, libxcb-icccm4, libxcb-image0, libxcb-keysyms1, "
     "libxcb-randr0, libxcb-render0, libxcb-render-util0, libxcb-shape0, libxcb-shm0, "
@@ -31,6 +31,17 @@ LINUX_DEPENDENCIES = (
 def hash_file(path):
     with path.open("rb") as stream:
         return hashlib.file_digest(stream, "sha256").hexdigest()
+
+
+def hdiutil(*arguments):
+    # Hosted macOS runners sometimes report a busy resource for a moment.
+    for attempt in range(3):
+        if attempt:
+            time.sleep(5)
+        result = subprocess.run(["hdiutil", *arguments])
+        if result.returncode == 0:
+            return
+    result.check_returncode()
 
 
 def copy_notices(destination):
@@ -52,7 +63,8 @@ def create_source_archive(output):
     files = [ROOT / name for name in SOURCE_FILES]
     for folder in SOURCE_FOLDERS:
         files.extend(path for path in (ROOT / folder).rglob("*")
-                     if path.is_file() and "__pycache__" not in path.parts and path.suffix != ".pyc")
+                     if path.is_file() and "__pycache__" not in path.parts and path.suffix != ".pyc"
+                     and not path.relative_to(ROOT).parts[1].endswith(("-runtime", ".egg-info")))
     archive_path = output / f"{PREFIX}-source.zip"
     with zipfile.ZipFile(archive_path, "w", zipfile.ZIP_DEFLATED, compresslevel=6) as archive:
         for path in sorted(files):
@@ -75,12 +87,19 @@ def package_windows(dist, output, iscc):
     return [portable, output / f"{PREFIX}-windows-x64-setup.exe"], "windows-x64"
 
 
+def without_owner(member):
+    # A release does not name the build account.
+    member.uid = member.gid = 0
+    member.uname = member.gname = "root"
+    return member
+
+
 def package_linux(dist, output, work):
     payload = dist / "ps4-pkg-extractor-ui"
     copy_notices(payload)
     portable = output / f"{PREFIX}-linux-x64-portable.tar.gz"
     with tarfile.open(portable, "w:gz") as archive:
-        archive.add(payload, arcname=payload.name)
+        archive.add(payload, arcname=payload.name, filter=without_owner)
     stage = work / "deb"
     shutil.copytree(payload, stage / "opt" / payload.name, symlinks=True)
     control = stage / "DEBIAN"
@@ -122,8 +141,8 @@ def package_macos(dist, output, work):
     shutil.copytree(application, stage / application.name, symlinks=True)
     (stage / "Applications").symlink_to("/Applications", target_is_directory=True)
     image = output / f"{PREFIX}-{target}.dmg"
-    subprocess.run(["hdiutil", "create", "-volname", "PS4 PKG Extractor UI",
-                    "-srcfolder", str(stage), "-ov", "-format", "UDZO", str(image)], check=True)
+    hdiutil("create", "-volname", "PS4 PKG Extractor UI", "-srcfolder", str(stage),
+            "-ov", "-format", "UDZO", str(image))
     return [portable, image], target
 
 

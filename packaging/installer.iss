@@ -8,7 +8,7 @@
 [Setup]
 AppId={{14561C28-9239-463F-A9C4-9E032A122419}
 AppName=murums PS4 PKG Extractor UI
-AppVersion=0.1.2
+AppVersion=0.2.0
 AppPublisher=murums
 DefaultDirName={localappdata}\Programs\murums PS4 PKG Extractor UI
 DefaultGroupName=murums PS4 PKG Extractor UI
@@ -18,7 +18,7 @@ ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
 MinVersion=10.0.18362
 OutputDir={#OutputDirectory}
-OutputBaseFilename=ps4-pkg-extractor-ui-0.1.2-windows-x64-setup
+OutputBaseFilename=ps4-pkg-extractor-ui-0.2.0-windows-x64-setup
 SetupIconFile=..\assets\icon.ico
 UninstallDisplayIcon={app}\PS4 PKG Extractor UI.exe
 LicenseFile=..\LICENSE
@@ -37,6 +37,10 @@ Source: "{#PayloadDirectory}\*"; DestDir: "{app}"; Flags: ignoreversion recurses
 [Icons]
 Name: "{group}\PS4 PKG Extractor UI"; Filename: "{app}\PS4 PKG Extractor UI.exe"
 Name: "{autodesktop}\PS4 PKG Extractor UI"; Filename: "{app}\PS4 PKG Extractor UI.exe"; Tasks: desktopicon
+
+[Registry]
+Root: HKCU; Subkey: "Software\murums"; Flags: dontcreatekey uninsdeletekeyifempty
+Root: HKCU; Subkey: "Software\murums\PS4 PKG Extractor UI"; Flags: dontcreatekey uninsdeletekey
 
 [Run]
 Filename: "{app}\PS4 PKG Extractor UI.exe"; Description: "Open PS4 PKG Extractor UI"; Flags: nowait postinstall skipifsilent
